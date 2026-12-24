@@ -24,13 +24,20 @@ def test_config_roundtrip(tmp_path: Path) -> None:
 
 
 def test_find_and_probe_fake_tool(tmp_path: Path) -> None:
+    import sys
+
     tools_dir = tmp_path / "tools"
     tools_dir.mkdir()
-    fake_ffmpeg = tools_dir / "ffmpeg"
-    fake_ffmpeg.write_text("#!/bin/sh\necho 'ffmpeg version 7.0-test'\n", encoding="utf-8")
-    fake_ffmpeg.chmod(fake_ffmpeg.stat().st_mode | stat.S_IEXEC)
+    if sys.platform == "win32":
+        fake_ffmpeg = tools_dir / "ffmpeg.cmd"
+        fake_ffmpeg.write_text("@echo off\r\necho ffmpeg version 7.0-test\r\n", encoding="utf-8")
+        found = find_executable("", ("ffmpeg.cmd",), extra_dirs=[tools_dir])
+    else:
+        fake_ffmpeg = tools_dir / "ffmpeg"
+        fake_ffmpeg.write_text("#!/bin/sh\necho 'ffmpeg version 7.0-test'\n", encoding="utf-8")
+        fake_ffmpeg.chmod(fake_ffmpeg.stat().st_mode | stat.S_IEXEC)
+        found = find_executable("", ("ffmpeg",), extra_dirs=[tools_dir])
 
-    found = find_executable("", ("ffmpeg",), extra_dirs=[tools_dir])
     assert Path(found) == fake_ffmpeg.resolve()
 
     detected = detect_all_tools(

@@ -195,5 +195,9 @@ def test_mp4decrypt_key_normalization_and_command() -> None:
 
 
 def test_parse_lines_and_suggest_output() -> None:
+    from pathlib import Path
+
     assert parse_lines("# comment\n  line1  \n\nline2\n") == ["line1", "line2"]
-    assert suggest_output_path("/tmp/demo.mkv", "_remuxed", "mp4") == "/tmp/demo_remuxed.mp4"
+    assert Path(suggest_output_path("/tmp/demo.mkv", "_remuxed", "mp4")) == Path(
+        "/tmp/demo_remuxed.mp4"
+    )

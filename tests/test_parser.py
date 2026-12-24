@@ -48,6 +48,36 @@ def test_plain_url_not_treated_as_cli() -> None:
     assert parse_pasted_command("https://example.com/index.m3u8").detected is False
 
 
+def test_parse_all_editable_n_m3u8dl_options() -> None:
+    pasted = (
+        'N_m3u8DL-RE "https://cdn.example.com/live.mpd" '
+        "--thread-count 16 --download-retry-count 5 -R 20M "
+        "-sv best -sa lang=en:for=best -ss all --sub-format VTT "
+        "-M format=mkv:muxer=mkvmerge:keep=true --del-after-done false "
+        "--decryption-engine FFMPEG --live-real-time-merge --live-record-limit 00:30:00 "
+        "--custom-proxy http://127.0.0.1:8080 --binary-merge"
+    )
+    parsed = parse_pasted_command(pasted)
+    assert parsed.detected is True
+    assert parsed.thread_count == 16
+    assert parsed.retry_count == 5
+    assert parsed.max_speed == "20M"
+    assert parsed.select_video == "best"
+    assert parsed.select_audio == "lang=en:for=best"
+    assert parsed.select_subtitle == "all"
+    assert parsed.sub_format == "VTT"
+    assert parsed.mux_enabled is True
+    assert parsed.mux_format == "mkv"
+    assert parsed.muxer == "mkvmerge"
+    assert parsed.keep_temp_after_mux is True
+    assert parsed.del_after_done is False
+    assert parsed.decryption_engine == "FFMPEG"
+    assert parsed.live_real_time_merge is True
+    assert parsed.live_record_limit == "00:30:00"
+    assert parsed.proxy_url == "http://127.0.0.1:8080"
+    assert "--binary-merge" in parsed.extra_args
+
+
 def test_diagnose_failure_hints() -> None:
     hint = diagnose_failure("n_m3u8dl_re", ["System.Exception: Failed to load URL"])
     assert "expired" in hint.lower() or "headers" in hint.lower()

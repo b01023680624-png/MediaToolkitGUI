@@ -26,6 +26,17 @@ def test_n_m3u8dl_progress_parser() -> None:
     assert u1.percent == 50.0
     assert "14.5MB/s" in u1.detail
 
+    glued = (
+        "01:26:06.277 INFO : Start downloading..."
+        "Vid Kbps ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━ 5/8 62.50% 41.31KB/66.09KB41.31KBps00:00:01"
+    )
+    u_glued = parser.feed(glued)
+    assert u_glued is not None
+    assert u_glued.percent == 62.5
+    assert "5/8" in u_glued.detail
+    assert "41.31KBps" in u_glued.detail
+    assert "ETA 00:00:01" in u_glued.detail
+
     u2 = parser.feed("Muxing tracks with ffmpeg...")
     assert u2 is not None
     assert "Muxing" in u2.detail

@@ -178,12 +178,18 @@ class MainWindow(QMainWindow):
     def _connect_signals(self) -> None:
         self.nav_group.idClicked.connect(self._switch_page)
         self.downloader_tab.job_submitted.connect(self._on_job_submitted)
+        self.downloader_tab.cancel_requested.connect(self.queue_manager.cancel_job)
+        self.downloader_tab.view_logs_requested.connect(self._open_job_logs)
         self.ffmpeg_tab.job_submitted.connect(self._on_job_submitted)
         self.decrypt_tab.job_submitted.connect(self._on_job_submitted)
         self.settings_tab.settings_saved.connect(self._on_settings_saved)
         self.settings_tab.detect_requested.connect(lambda _: self.refresh_tools(probe_versions=True))
         self.queue_manager.queue_changed.connect(self._update_queue_badge)
         self.queue_manager.job_updated.connect(self._update_activity_bar)
+
+    def _open_job_logs(self, job_id: str) -> None:
+        self._switch_page(3)
+        self.queue_tab.select_job(job_id)
 
     def _switch_page(self, index: int) -> None:
         self.stack.setCurrentIndex(index)
@@ -216,15 +222,23 @@ class MainWindow(QMainWindow):
             self.queue_tab.select_job(job.job_id)
 
     def _update_activity_bar(self, job_id: str) -> None:
-        if self._tracked_job_id and job_id != self._tracked_job_id:
-            return
         job = self.queue_manager.get_job(job_id)
         if not job:
             return
 
+        if job.tool_kind == "n_m3u8dl_re":
+            self.downloader_tab.update_live_progress(job)
+
+        if self._tracked_job_id and job_id != self._tracked_job_id:
+            return
+
         self.activity_bar.setVisible(True)
         self.act_title.setText(job.title)
-        self.act_progress.setValue(int(round(job.progress)))
+        if job.status == JobStatus.RUNNING and job.progress < 0:
+            self.act_progress.setRange(0, 0)
+        else:
+            self.act_progress.setRange(0, 100)
+            self.act_progress.setValue(max(0, min(100, int(round(job.progress)))))
 
         variant = {
             JobStatus.QUEUED: "muted",

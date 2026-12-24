@@ -237,8 +237,11 @@ class QueueTab(QWidget):
         bar_l = QHBoxLayout(bar_wrap)
         bar_l.setContentsMargins(6, 10, 6, 10)
         pbar = QProgressBar()
-        pbar.setRange(0, 100)
-        pbar.setValue(int(round(job.progress)))
+        if job.status == JobStatus.RUNNING and job.progress < 0:
+            pbar.setRange(0, 0)
+        else:
+            pbar.setRange(0, 100)
+            pbar.setValue(max(0, min(100, int(round(job.progress)))))
         bar_l.addWidget(pbar)
         self.table.setCellWidget(row, 3, bar_wrap)
 

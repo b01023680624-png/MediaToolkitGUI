@@ -206,32 +206,57 @@ class CollapsibleSection(QWidget):
 
 
 class CommandPreviewBox(SectionCard):
-    """Read-only live CLI command preview box with a Copy button."""
+    """Live CLI command preview & optional two-way editor box with Copy and Apply buttons."""
 
-    def __init__(self, title: str = "Command Preview", parent: QWidget | None = None) -> None:
+    apply_requested = Signal(str)
+
+    def __init__(
+        self,
+        title: str = "Command Preview",
+        editable: bool = False,
+        parent: QWidget | None = None,
+    ) -> None:
         super().__init__(parent=parent)
+        self._editable = editable
         top_row = QHBoxLayout()
         lbl = QLabel(title, self)
         lbl.setObjectName("SectionTitle")
-        self.copy_btn = QPushButton("Copy Command", self)
-        self.copy_btn.setMinimumWidth(132)
-        self.copy_btn.clicked.connect(self._copy)
         top_row.addWidget(lbl)
         top_row.addStretch()
+
+        if editable:
+            self.apply_btn = QPushButton("Sync Command -> Options", self)
+            self.apply_btn.setObjectName("SuccessButton")
+            self.apply_btn.clicked.connect(
+                lambda: self.apply_requested.emit(self.preview.toPlainText())
+            )
+            top_row.addWidget(self.apply_btn)
+
+        self.copy_btn = QPushButton("Copy Command", self)
+        self.copy_btn.setMinimumWidth(142)
+        self.copy_btn.clicked.connect(self._copy)
         top_row.addWidget(self.copy_btn)
         self.main_layout.addLayout(top_row)
 
         self.preview = QPlainTextEdit(self)
         self.preview.setObjectName("CodeBox")
-        self.preview.setReadOnly(True)
-        self.preview.setMaximumHeight(82)
-        self.preview.setPlaceholderText("Fill in required fields above to preview the command...")
+        self.preview.setReadOnly(not editable)
+        self.preview.setMaximumHeight(96 if editable else 82)
+        self.preview.setPlaceholderText(
+            "Paste or edit a command here and click 'Sync Command -> Options', or edit options above..."
+            if editable
+            else "Fill in required fields above to preview the command..."
+        )
         self.main_layout.addWidget(self.preview)
 
     def set_command(self, text: str) -> None:
+        if self._editable and self.preview.hasFocus():
+            return
         self.preview.setPlainText(text)
 
     def set_error(self, message: str) -> None:
+        if self._editable and self.preview.hasFocus():
+            return
         self.preview.setPlainText(f"# {message}")
 
     def _copy(self) -> None:

@@ -1,7 +1,8 @@
-"""Clean, simple-first N_m3u8DL-RE Downloader tab with smart pasted-command auto-parsing."""
+"""Simple-first N_m3u8DL-RE Downloader tab with live progress card and full two-way command editing."""
 
 from __future__ import annotations
 
+import shlex
 from pathlib import Path
 
 from PySide6.QtCore import Signal
@@ -16,6 +17,7 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QMessageBox,
     QPlainTextEdit,
+    QProgressBar,
     QPushButton,
     QSpinBox,
     QVBoxLayout,
@@ -29,28 +31,34 @@ from app.core.commands import (
     parse_lines,
 )
 from app.core.config import AppConfig
-from app.core.parser import parse_pasted_command
-from app.core.queue_manager import MediaJob
+from app.core.parser import ParsedCommand, diagnose_failure, parse_pasted_command
+from app.core.queue_manager import JobStatus, MediaJob
 from app.core.tools import ToolInfo
 from app.ui.widgets import (
     CollapsibleSection,
     CommandPreviewBox,
     PathPicker,
     SectionCard,
+    StatusPill,
     make_scroll_page,
+    open_folder_in_os,
 )
 
 
 class DownloaderTab(QWidget):
-    """Simple, focused GUI for N_m3u8DL-RE with auto-parsing for pasted CLI commands."""
+    """Clean GUI for N_m3u8DL-RE with live progress tracking and full two-way command <-> option editing."""
 
     job_submitted = Signal(object, bool)  # (MediaJob, open_queue_tab)
+    cancel_requested = Signal(str)  # job_id
+    view_logs_requested = Signal(str)  # job_id
 
     def __init__(self, config: AppConfig, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self._config = config
         self._tools: dict[str, ToolInfo] = {}
         self._parsing_guard = False
+        self._live_job_id: str | None = None
+        self._live_output_hint: str = ""
         self._build_ui()
         self.apply_config_defaults(config)
         self._connect_signals()
@@ -83,18 +91,17 @@ class DownloaderTab(QWidget):
         layout.setContentsMargins(28, 22, 28, 28)
         layout.setSpacing(16)
 
-        # Clean header
         title = QLabel("Download Stream")
         title.setObjectName("PageTitle")
         subtitle = QLabel(
-            "Paste a stream link (.m3u8 / .mpd) — or paste a full N_m3u8DL-RE / curl command and all fields fill automatically."
+            "Paste a stream link (.m3u8 / .mpd) or a full N_m3u8DL-RE / curl command — all options populate automatically so you can edit them visually."
         )
         subtitle.setObjectName("PageSubtitle")
         subtitle.setWordWrap(True)
         layout.addWidget(title)
         layout.addWidget(subtitle)
 
-        # Smart-parse feedback banner (hidden until a full command is pasted)
+        # Smart-parse feedback banner
         self.parse_banner = QFrame()
         self.parse_banner.setObjectName("InfoBanner")
         pb_layout = QHBoxLayout(self.parse_banner)
@@ -102,15 +109,19 @@ class DownloaderTab(QWidget):
         self.parse_banner_lbl = QLabel("")
         self.parse_banner_lbl.setObjectName("InfoText")
         self.parse_banner_lbl.setWordWrap(True)
+        self.toggle_opts_shortcut_btn = QPushButton("Edit All Options")
+        self.toggle_opts_shortcut_btn.clicked.connect(
+            lambda: self.advanced_drawer.set_expanded(True)
+        )
         pb_layout.addWidget(self.parse_banner_lbl, 1)
+        pb_layout.addWidget(self.toggle_opts_shortcut_btn)
         self.parse_banner.setVisible(False)
         layout.addWidget(self.parse_banner)
 
-        # Main simple card — everything essential fits comfortably with zero scrolling
+        # Main simple card
         main_card = SectionCard()
         form = QFormLayout()
         form.setSpacing(12)
-        form.setLabelAlignment(form.labelAlignment())
 
         self.url_picker = PathPicker(
             mode="open_file",
@@ -119,7 +130,6 @@ class DownloaderTab(QWidget):
             show_paste=True,
         )
 
-        # Output Name + Format in one clean row
         name_fmt_row = QHBoxLayout()
         name_fmt_row.setSpacing(10)
         self.save_name_edit = QLineEdit()
@@ -153,7 +163,6 @@ class DownloaderTab(QWidget):
         form.addRow("Key (Optional):", self.keys_edit)
         main_card.body_layout().addLayout(form)
 
-        # Prominent action bar inside the main card
         actions = QHBoxLayout()
         actions.setSpacing(10)
         self.reset_btn = QPushButton("Clear")
@@ -172,13 +181,54 @@ class DownloaderTab(QWidget):
         main_card.body_layout().addLayout(actions)
         layout.addWidget(main_card)
 
-        # Collapsible Advanced Options Drawer (keeps default UI super clean!)
+        # Prominent Live Download Progress Card right on the Download screen
+        self.progress_card = SectionCard()
+        prog_top = QHBoxLayout()
+        self.prog_pill = StatusPill("Running", "info")
+        self.prog_title = QLabel("Downloading...")
+        self.prog_title.setObjectName("SectionTitle")
+        self.prog_open_btn = QPushButton("Open Folder")
+        self.prog_open_btn.clicked.connect(lambda: open_folder_in_os(self._live_output_hint))
+        self.prog_logs_btn = QPushButton("View Logs")
+        self.prog_logs_btn.clicked.connect(self._on_view_logs_clicked)
+        self.prog_cancel_btn = QPushButton("Cancel")
+        self.prog_cancel_btn.setObjectName("DangerButton")
+        self.prog_cancel_btn.clicked.connect(self._on_cancel_clicked)
+
+        prog_top.addWidget(self.prog_pill)
+        prog_top.addWidget(self.prog_title, 1)
+        prog_top.addWidget(self.prog_open_btn)
+        prog_top.addWidget(self.prog_logs_btn)
+        prog_top.addWidget(self.prog_cancel_btn)
+        self.progress_card.body_layout().addLayout(prog_top)
+
+        self.prog_bar = QProgressBar()
+        self.prog_bar.setRange(0, 100)
+        self.prog_bar.setMinimumHeight(24)
+        self.progress_card.body_layout().addWidget(self.prog_bar)
+
+        self.prog_detail = QLabel("Starting...")
+        self.prog_detail.setObjectName("MutedLabel")
+        self.prog_detail.setWordWrap(True)
+        self.progress_card.body_layout().addWidget(self.prog_detail)
+
+        self.progress_card.setVisible(False)
+        layout.addWidget(self.progress_card)
+
+        # Collapsible Options & Two-Way Command Editor
         self.advanced_drawer = CollapsibleSection(
-            "Advanced Options (Headers, Stream Filters, Proxy, Live, Command Preview)",
+            "Edit Options && Command (Headers, Stream Filters, Proxy, Live, Editable Command)",
             expanded=False,
         )
 
-        # Row 1 inside Advanced: Headers + Stream Selection
+        # Editable Command Box right at the top of the drawer so editing is effortless
+        self.preview_box = CommandPreviewBox(
+            "Editable N_m3u8DL-RE Command",
+            editable=True,
+        )
+        self.preview_box.apply_requested.connect(self._apply_command_from_editor)
+        self.advanced_drawer.content_layout.addWidget(self.preview_box)
+
         adv_row1 = QHBoxLayout()
         adv_row1.setSpacing(14)
 
@@ -254,7 +304,6 @@ class DownloaderTab(QWidget):
         adv_row1.addWidget(stream_card, 1)
         self.advanced_drawer.content_layout.addLayout(adv_row1)
 
-        # Row 2 inside Advanced: Temp / Mux / Live / Extra Args
         misc_card = SectionCard("Muxing, Temp Files & Live Recording")
         m_grid = QGridLayout()
         m_grid.setSpacing(8)
@@ -289,9 +338,6 @@ class DownloaderTab(QWidget):
         m_grid.addWidget(self.extra_args_edit, 4, 1, 1, 3)
         misc_card.body_layout().addLayout(m_grid)
         self.advanced_drawer.content_layout.addWidget(misc_card)
-
-        self.preview_box = CommandPreviewBox("Generated N_m3u8DL-RE Command")
-        self.advanced_drawer.content_layout.addWidget(self.preview_box)
 
         layout.addWidget(self.advanced_drawer)
         layout.addStretch()
@@ -330,49 +376,145 @@ class DownloaderTab(QWidget):
         ):
             sig.connect(self.refresh_preview)
 
+    def _apply_parsed_command(self, parsed: ParsedCommand, auto_expand: bool = True) -> None:
+        """Populate every GUI option from a ParsedCommand so the user can edit everything visually."""
+        self._parsing_guard = True
+        try:
+            self.url_picker.setText(parsed.url)
+            self.headers_edit.setPlainText("\n".join(parsed.headers))
+            self.keys_edit.setPlainText("\n".join(parsed.keys))
+            if parsed.key_text_file:
+                self.key_file_picker.setText(parsed.key_text_file)
+            if parsed.decryption_engine:
+                idx = self.decryption_engine_combo.findText(parsed.decryption_engine)
+                if idx >= 0:
+                    self.decryption_engine_combo.setCurrentIndex(idx)
+            if parsed.save_name:
+                self.save_name_edit.setText(parsed.save_name)
+            if parsed.save_dir:
+                self.save_dir_picker.setText(parsed.save_dir)
+            if parsed.tmp_dir:
+                self.tmp_dir_picker.setText(parsed.tmp_dir)
+            if parsed.mux_enabled is not None:
+                self.mux_enabled_chk.setChecked(parsed.mux_enabled)
+            if parsed.mux_format:
+                idx = self.mux_format_combo.findText(parsed.mux_format)
+                if idx >= 0:
+                    self.mux_format_combo.setCurrentIndex(idx)
+            if parsed.muxer:
+                idx = self.muxer_combo.findText(parsed.muxer)
+                if idx >= 0:
+                    self.muxer_combo.setCurrentIndex(idx)
+            if parsed.keep_temp_after_mux is not None:
+                self.keep_temp_chk.setChecked(parsed.keep_temp_after_mux)
+            if parsed.auto_select is not None:
+                self.auto_select_chk.setChecked(parsed.auto_select)
+            self.select_video_combo.setCurrentText(parsed.select_video)
+            self.select_audio_combo.setCurrentText(parsed.select_audio)
+            self.select_sub_combo.setCurrentText(parsed.select_subtitle)
+            if parsed.sub_format:
+                idx = self.sub_format_combo.findText(parsed.sub_format)
+                if idx >= 0:
+                    self.sub_format_combo.setCurrentIndex(idx)
+            if parsed.thread_count is not None:
+                self.threads_spin.setValue(parsed.thread_count)
+            if parsed.retry_count is not None:
+                self.retries_spin.setValue(parsed.retry_count)
+            self.max_speed_edit.setText(parsed.max_speed)
+            self.proxy_edit.setText(parsed.proxy_url)
+            if parsed.use_system_proxy is not None:
+                self.use_sys_proxy_chk.setChecked(parsed.use_system_proxy)
+            if parsed.del_after_done is not None:
+                self.del_after_done_chk.setChecked(parsed.del_after_done)
+            if parsed.no_date_info is not None:
+                self.no_date_info_chk.setChecked(parsed.no_date_info)
+            if parsed.live_real_time_merge is not None:
+                self.live_merge_chk.setChecked(parsed.live_real_time_merge)
+            self.live_limit_edit.setText(parsed.live_record_limit)
+            self.extra_args_edit.setText(
+                " ".join(shlex.quote(a) for a in parsed.extra_args) if parsed.extra_args else ""
+            )
+
+            self.parse_banner_lbl.setText(
+                f"Loaded command into editable options ({parsed.summary()}). Change any option below — the command updates live!"
+            )
+            self.parse_banner.setVisible(True)
+            if auto_expand:
+                self.advanced_drawer.set_expanded(True)
+        finally:
+            self._parsing_guard = False
+
+        # Force preview refresh even if preview widget currently has focus
+        self.preview_box.preview.clearFocus()
+        self.refresh_preview()
+
     def _on_url_changed(self, text: str) -> None:
         if self._parsing_guard:
             return
         parsed = parse_pasted_command(text)
         if parsed.detected and parsed.url:
-            self._parsing_guard = True
-            try:
-                self.url_picker.setText(parsed.url)
-                if parsed.headers:
-                    existing = parse_lines(self.headers_edit.toPlainText())
-                    merged = existing + [h for h in parsed.headers if h not in existing]
-                    self.headers_edit.setPlainText("\n".join(merged))
-                if parsed.keys:
-                    existing_k = parse_lines(self.keys_edit.toPlainText())
-                    merged_k = existing_k + [k for k in parsed.keys if k not in existing_k]
-                    self.keys_edit.setPlainText("\n".join(merged_k))
-                if parsed.save_name and not self.save_name_edit.text().strip():
-                    self.save_name_edit.setText(parsed.save_name)
-                if parsed.save_dir:
-                    self.save_dir_picker.setText(parsed.save_dir)
-                if parsed.mux_format:
-                    idx = self.mux_format_combo.findText(parsed.mux_format)
-                    if idx >= 0:
-                        self.mux_format_combo.setCurrentIndex(idx)
-                if parsed.select_video:
-                    self.select_video_combo.setCurrentText(parsed.select_video)
-                if parsed.select_audio:
-                    self.select_audio_combo.setCurrentText(parsed.select_audio)
-                if parsed.select_subtitle:
-                    self.select_sub_combo.setCurrentText(parsed.select_subtitle)
-                if parsed.proxy_url:
-                    self.proxy_edit.setText(parsed.proxy_url)
-
-                self.parse_banner_lbl.setText(
-                    f"Auto-parsed pasted command ({parsed.summary()}). Ready to download!"
-                )
-                self.parse_banner.setVisible(True)
-            finally:
-                self._parsing_guard = False
-        elif not text.strip():
+            self._apply_parsed_command(parsed, auto_expand=True)
+            return
+        if not text.strip():
             self.parse_banner.setVisible(False)
-
         self.refresh_preview()
+
+    def _apply_command_from_editor(self, raw_cmd: str) -> None:
+        parsed = parse_pasted_command(raw_cmd)
+        if not parsed.detected or not parsed.url:
+            QMessageBox.information(
+                self,
+                "Could Not Parse Command",
+                "Paste a valid N_m3u8DL-RE or curl command containing a URL, then click 'Sync Command -> Options'.",
+            )
+            return
+        self._apply_parsed_command(parsed, auto_expand=True)
+
+    def update_live_progress(self, job: MediaJob) -> None:
+        """Update the inline Download Progress Card on this screen in real time."""
+        if job.tool_kind != "n_m3u8dl_re":
+            return
+        self._live_job_id = job.job_id
+        self._live_output_hint = job.output_hint or job.working_dir
+        self.progress_card.setVisible(True)
+        self.prog_title.setText(job.title)
+
+        variant = {
+            JobStatus.QUEUED: "muted",
+            JobStatus.RUNNING: "info",
+            JobStatus.COMPLETED: "ok",
+            JobStatus.FAILED: "error",
+            JobStatus.CANCELED: "warn",
+        }.get(job.status, "muted")
+        self.prog_pill.set_status(job.status.value, variant)
+
+        if job.status == JobStatus.RUNNING and job.progress < 0:
+            # Indeterminate pulsing bar while parsing playlist
+            self.prog_bar.setRange(0, 0)
+        else:
+            self.prog_bar.setRange(0, 100)
+            pct_val = max(0, min(100, int(round(job.progress))))
+            self.prog_bar.setValue(pct_val)
+            self.prog_bar.setFormat(f"{pct_val}%")
+
+        detail_text = job.detail
+        if job.status == JobStatus.FAILED:
+            hint = diagnose_failure(job.tool_kind, job.logs)
+            if hint:
+                detail_text = f"{job.detail} — {hint}"
+        self.prog_detail.setText(detail_text)
+
+        is_active = job.status in (JobStatus.QUEUED, JobStatus.RUNNING)
+        self.prog_cancel_btn.setVisible(is_active)
+        self.prog_open_btn.setVisible(bool(self._live_output_hint))
+
+    def _on_cancel_clicked(self) -> None:
+        if self._live_job_id:
+            self.cancel_requested.emit(self._live_job_id)
+
+    def _on_view_logs_clicked(self) -> None:
+        if self._live_job_id:
+            self.view_logs_requested.emit(self._live_job_id)
 
     def _build_options(self) -> DownloaderOptions:
         ffmpeg_info = self._tools.get("ffmpeg")
@@ -417,7 +559,7 @@ class DownloaderTab(QWidget):
         hdr_count = len(parse_lines(self.headers_edit.toPlainText()))
         suffix = f" — {hdr_count} header(s) active" if hdr_count else ""
         self.advanced_drawer._base_title = (
-            f"Advanced Options (Headers, Stream Filters, Proxy, Live, Command Preview){suffix}"
+            f"Edit Options && Command (Headers, Stream Filters, Proxy, Live, Editable Command){suffix}"
         )
         self.advanced_drawer._on_toggled(self.advanced_drawer.toggle_btn.isChecked())
 
@@ -468,6 +610,11 @@ class DownloaderTab(QWidget):
         self.keys_edit.clear()
         self.key_file_picker.setText("")
         self.headers_edit.clear()
+        self.select_video_combo.setCurrentText("")
+        self.select_audio_combo.setCurrentText("")
+        self.select_sub_combo.setCurrentText("")
+        self.max_speed_edit.clear()
+        self.proxy_edit.clear()
         self.extra_args_edit.clear()
         self.live_limit_edit.clear()
         self.parse_banner.setVisible(False)

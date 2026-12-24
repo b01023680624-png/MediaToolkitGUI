@@ -12,15 +12,35 @@ FFMPEG_DURATION_RE = re.compile(r"Duration:\s*(\d{2}):(\d{2}):(\d{2}(?:\.\d+)?)"
 FFMPEG_TIME_RE = re.compile(r"time=(\d{2}):(\d{2}):(\d{2}(?:\.\d+)?)")
 FFMPEG_SPEED_RE = re.compile(r"speed=\s*([0-9.]+x)")
 
-# N_m3u8DL-RE percentage / speed patterns (e.g. "45.67% 12.34MB/s" or "120/250 48.00%")
+# N_m3u8DL-RE patterns:
+# Real redirected output example:
+# "Vid 1920x1080 ━━━━━━━━━━━━━━━━━━ 5/8 62.50% 41.31KB/66.09KB41.31KBps00:00:00"
 PERCENT_RE = re.compile(r"(?<!\d)(\d{1,3}(?:\.\d+)?)\s*%")
-SPEED_RE = re.compile(r"(\d+(?:\.\d+)?\s*(?:KB|MB|GB|KiB|MiB|GiB|B)/s)", re.IGNORECASE)
 FRACTION_RE = re.compile(r"(?<!\d)(\d+)\s*/\s*(\d+)(?!\d)")
+SIZE_PAIR_RE = re.compile(
+    r"(\d+(?:\.\d+)?\s*(?:B|KB|MB|GB|KiB|MiB|GiB)\s*/\s*\d+(?:\.\d+)?\s*(?:B|KB|MB|GB|KiB|MiB|GiB))",
+    re.IGNORECASE,
+)
+SPEED_RE = re.compile(
+    r"(-?\d+(?:\.\d+)?\s*(?:KB|MB|GB|KiB|MiB|GiB|B)(?:/s|ps))",
+    re.IGNORECASE,
+)
+ETA_RE = re.compile(r"(\d{2}:\d{2}:\d{2})")
+TRACK_RE = re.compile(r"\b(Vid|Aud|Sub)\b")
 
 
 def strip_ansi(text: str) -> str:
     """Remove ANSI color/cursor escape codes from CLI output."""
     return ANSI_ESCAPE_RE.sub("", text)
+
+
+def split_cli_frames(text: str) -> list[str]:
+    """Split glued Spectre.Console / N_m3u8DL-RE output chunks into clean readable frames."""
+    cleaned = strip_ansi(text).replace("\r\n", "\n").replace("\r", "\n")
+    # Insert newlines before N_m3u8DL-RE timestamps ("01:26:06.434 INFO :") and progress bars ("Vid ... ━━━")
+    cleaned = re.sub(r"(?<!\n)(\d{2}:\d{2}:\d{2}\.\d{3}\s+(?:INFO|WARN|ERROR|DEBUG)\s*:)", r"\n\1", cleaned)
+    cleaned = re.sub(r"(?<!\n)((?:Vid|Aud|Sub)\s+[^\n━]{0,40}━{3,})", r"\n\1", cleaned)
+    return [line.strip() for line in cleaned.split("\n") if line.strip()]
 
 
 def hms_to_seconds(hours: str, minutes: str, seconds: str) -> float:
@@ -44,11 +64,18 @@ class ProgressParser:
         self.last_percent: float = 0.0
 
     def feed(self, raw_line: str) -> ProgressUpdate | None:
-        """Process a single output line and return a ProgressUpdate if progress changed."""
-        line = strip_ansi(raw_line).strip()
+        """Process one or more output frames and return the latest ProgressUpdate if progress changed."""
+        frames = split_cli_frames(raw_line)
+        latest: ProgressUpdate | None = None
+        for frame in frames:
+            upd = self._feed_single(frame)
+            if upd is not None:
+                latest = upd
+        return latest
+
+    def _feed_single(self, line: str) -> ProgressUpdate | None:
         if not line:
             return None
-
         if self.tool_kind == "ffmpeg":
             return self._parse_ffmpeg(line)
         if self.tool_kind == "n_m3u8dl_re":
@@ -81,29 +108,64 @@ class ProgressParser:
 
     def _parse_n_m3u8dl(self, line: str) -> ProgressUpdate | None:
         pct_match = PERCENT_RE.search(line)
+        frac_match = FRACTION_RE.search(line)
+        size_match = SIZE_PAIR_RE.search(line)
         speed_match = SPEED_RE.search(line)
-        speed_str = f" • {speed_match.group(1)}" if speed_match else ""
+        track_match = TRACK_RE.search(line)
+
+        # Find ETA after the percentage/speed, avoiding leading log timestamps
+        eta_str = ""
+        if pct_match:
+            tail = line[pct_match.end() :]
+            eta_m = ETA_RE.search(tail)
+            if eta_m:
+                eta_str = f"ETA {eta_m.group(1)}"
+
+        speed_val = ""
+        if speed_match:
+            raw_speed = speed_match.group(1).strip()
+            if not raw_speed.startswith("-"):
+                speed_val = raw_speed
+
+        track_prefix = f"{track_match.group(1)} " if track_match else ""
 
         if pct_match:
             pct = max(0.0, min(100.0, float(pct_match.group(1))))
             self.last_percent = pct
-            return ProgressUpdate(percent=pct, detail=f"{pct:.1f}%{speed_str}")
+            parts = [f"{track_prefix}{pct:.1f}%".strip()]
+            if frac_match:
+                done, total = int(frac_match.group(1)), int(frac_match.group(2))
+                if total > 0 and done <= total:
+                    parts.append(f"{done}/{total}")
+            if size_match:
+                parts.append(size_match.group(1).replace(" ", ""))
+            if speed_val:
+                parts.append(speed_val)
+            if eta_str:
+                parts.append(eta_str)
+            return ProgressUpdate(percent=pct, detail=" • ".join(parts))
 
-        frac_match = FRACTION_RE.search(line)
-        if frac_match:
+        if frac_match and "━" in line:
             done, total = int(frac_match.group(1)), int(frac_match.group(2))
             if total > 0 and done <= total:
                 pct = max(0.0, min(100.0, (done / total) * 100.0))
                 self.last_percent = pct
-                return ProgressUpdate(
-                    percent=pct, detail=f"{done}/{total} ({pct:.1f}%){speed_str}"
-                )
+                parts = [f"{track_prefix}{done}/{total} ({pct:.1f}%)".strip()]
+                if speed_val:
+                    parts.append(speed_val)
+                return ProgressUpdate(percent=pct, detail=" • ".join(parts))
 
         lower = line.lower()
-        if "mux" in lower or "merging" in lower:
-            return ProgressUpdate(percent=self.last_percent, detail="Muxing streams...")
+        if "loading url" in lower or "parsing streams" in lower:
+            return ProgressUpdate(percent=None, detail="Parsing stream playlist...")
+        if "start downloading" in lower:
+            return ProgressUpdate(percent=0.0, detail="Starting download...")
         if "decrypt" in lower:
-            return ProgressUpdate(percent=self.last_percent, detail="Decrypting...")
+            return ProgressUpdate(percent=self.last_percent, detail="Decrypting segments...")
+        if "binary merging" in lower or "merging" in lower:
+            return ProgressUpdate(percent=self.last_percent, detail="Merging segments...")
+        if "muxing" in lower or "muxafterdone" in lower:
+            return ProgressUpdate(percent=self.last_percent, detail="Muxing streams with FFmpeg...")
         return None
 
     def _parse_mp4decrypt(self, line: str) -> ProgressUpdate | None:
@@ -112,7 +174,6 @@ class ProgressParser:
             pct = max(0.0, min(100.0, float(pct_match.group(1))))
             self.last_percent = pct
             return ProgressUpdate(percent=pct, detail=f"Decrypting {pct:.1f}%")
-        # mp4decrypt --show-progress outputs dots or "===>" progress bars
         if set(line) <= {".", "=", ">", "[", "]", " "}:
             return ProgressUpdate(percent=None, detail="Decrypting...")
         return None

@@ -213,6 +213,8 @@ class QueueManager(QObject):
             return
         if percent >= 0:
             job.progress = percent
+        elif job.progress <= 0:
+            job.progress = -1.0
         if detail:
             job.detail = detail
         self.job_updated.emit(job_id)

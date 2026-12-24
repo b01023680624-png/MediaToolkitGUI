@@ -1,4 +1,4 @@
-"""Smart parser for pasted N_m3u8DL-RE or curl commands."""
+"""Smart full-featured parser for pasted N_m3u8DL-RE or curl commands."""
 
 from __future__ import annotations
 
@@ -9,20 +9,36 @@ from dataclasses import dataclass, field
 
 @dataclass
 class ParsedCommand:
-    """Fields extracted from a pasted N_m3u8DL-RE or curl CLI string."""
+    """All structured GUI options extracted from a pasted N_m3u8DL-RE or curl command."""
 
     detected: bool = False
     source_kind: str = ""  # "n_m3u8dl_re" or "curl"
     url: str = ""
     headers: list[str] = field(default_factory=list)
     keys: list[str] = field(default_factory=list)
+    key_text_file: str = ""
+    decryption_engine: str = ""
     save_name: str = ""
     save_dir: str = ""
+    tmp_dir: str = ""
+    mux_enabled: bool | None = None
     mux_format: str = ""
+    muxer: str = ""
+    keep_temp_after_mux: bool | None = None
+    auto_select: bool | None = None
     select_video: str = ""
     select_audio: str = ""
     select_subtitle: str = ""
+    sub_format: str = ""
+    thread_count: int | None = None
+    retry_count: int | None = None
+    max_speed: str = ""
     proxy_url: str = ""
+    use_system_proxy: bool | None = None
+    del_after_done: bool | None = None
+    no_date_info: bool | None = None
+    live_real_time_merge: bool | None = None
+    live_record_limit: str = ""
     extra_args: list[str] = field(default_factory=list)
 
     def summary(self) -> str:
@@ -37,18 +53,36 @@ class ParsedCommand:
             parts.append(f"name '{self.save_name}'")
         if self.mux_format:
             parts.append(f"format {self.mux_format.upper()}")
+        if self.thread_count is not None:
+            parts.append(f"{self.thread_count} threads")
+        if self.select_video or self.select_audio or self.select_subtitle:
+            parts.append("stream filters")
+        if self.extra_args:
+            parts.append(f"{len(self.extra_args)} extra flag(s)")
         return ", ".join(parts)
 
 
 def _safe_split(text: str) -> list[str]:
     """Split a shell command line forgivingly across Windows/Linux quoting styles."""
-    # Remove line continuations (`\` on bash, `^` on cmd, `` ` `` on PowerShell)
     cleaned = re.sub(r"\s*(\\|\^|`)\s*\r?\n\s*", " ", text.strip())
     try:
         return shlex.split(cleaned, posix=True)
     except ValueError:
-        # Fallback if quotes are unbalanced (e.g., partial copy-paste)
-        return shlex.split(cleaned + '"', posix=True) if cleaned.count('"') % 2 else cleaned.split()
+        if cleaned.count('"') % 2 == 1:
+            try:
+                return shlex.split(cleaned + '"', posix=True)
+            except ValueError:
+                pass
+        return cleaned.split()
+
+
+def _parse_bool(val: str) -> bool | None:
+    low = val.strip().lower()
+    if low in ("true", "1", "yes"):
+        return True
+    if low in ("false", "0", "no"):
+        return False
+    return None
 
 
 def looks_like_cli_command(text: str) -> bool:
@@ -57,18 +91,29 @@ def looks_like_cli_command(text: str) -> bool:
     if not s:
         return False
     low = s.lower()
-    if re.match(r'^"?([^"\s]*[/\\])?(n_m3u8dl-re(\.exe)?|curl(\.exe)?)"?\s+', low):
+    if re.match(r'^["\']?([^"\'\s]*[/\\])?(n_m3u8dl-re(\.exe)?|curl(\.exe)?)["\']?\s+', low):
         return True
-    # Also catch cases where user pasted `"https://..." -H "..." --key ...` without the exe name
-    if (" -h " in low or " --header " in low or " --key " in low) and (
-        "http://" in low or "https://" in low
-    ):
+    # Also catch pasted arguments without the binary name (e.g. `"https://..." -H "..." --key ...`)
+    if any(
+        flag in low
+        for flag in (
+            " -h ",
+            " --header ",
+            " --key ",
+            " --save-name ",
+            " -m ",
+            " --mux-after-done ",
+            " -sv ",
+            " -sa ",
+            " --thread-count ",
+        )
+    ) and ("http://" in low or "https://" in low or ".m3u8" in low or ".mpd" in low):
         return True
     return False
 
 
 def parse_pasted_command(raw_text: str) -> ParsedCommand:
-    """Parse a pasted N_m3u8DL-RE or curl command into structured GUI fields."""
+    """Parse a pasted N_m3u8DL-RE or curl command into all structured GUI options."""
     if not looks_like_cli_command(raw_text):
         return ParsedCommand(detected=False)
 
@@ -90,76 +135,139 @@ def parse_pasted_command(raw_text: str) -> ParsedCommand:
         idx = 0
 
     n = len(tokens)
+
+    def peek_next() -> str:
+        return tokens[idx + 1] if idx + 1 < n else ""
+
+    def take_next() -> str:
+        nonlocal idx
+        if idx + 1 < n:
+            idx += 1
+            return tokens[idx]
+        return ""
+
+    def take_optional_bool(default: bool = True) -> bool:
+        nxt = peek_next()
+        parsed = _parse_bool(nxt)
+        if parsed is not None:
+            take_next()
+            return parsed
+        return default
+
     while idx < n:
         tok = tokens[idx]
         low = tok.lower()
 
-        def take_next() -> str:
-            nonlocal idx
-            if idx + 1 < n:
-                idx += 1
-                return tokens[idx]
-            return ""
+        # Split --flag=value into (flag, inline_val)
+        inline_val: str | None = None
+        if tok.startswith("--") and "=" in tok:
+            flag, inline_val = tok.split("=", 1)
+            flag_low = flag.lower()
+        else:
+            flag = tok
+            flag_low = low
 
-        if tok in ("-H", "--header"):
-            val = take_next()
+        def get_val() -> str:
+            return inline_val if inline_val is not None else take_next()
+
+        if flag in ("-H", "--header") or flag_low == "--header":
+            val = get_val()
             if val:
                 result.headers.append(val)
-        elif low.startswith("--header="):
-            result.headers.append(tok.split("=", 1)[1])
-        elif tok == "--key":
-            val = take_next()
+        elif flag_low == "--key":
+            val = get_val()
             if val:
                 result.keys.append(val)
-        elif low.startswith("--key="):
-            result.keys.append(tok.split("=", 1)[1])
-        elif tok == "--save-name":
-            result.save_name = take_next()
-        elif low.startswith("--save-name="):
-            result.save_name = tok.split("=", 1)[1]
-        elif tok == "--save-dir":
-            result.save_dir = take_next()
-        elif low.startswith("--save-dir="):
-            result.save_dir = tok.split("=", 1)[1]
-        elif tok in ("-sv", "--select-video"):
-            result.select_video = take_next()
-        elif tok in ("-sa", "--select-audio"):
-            result.select_audio = take_next()
-        elif tok in ("-ss", "--select-subtitle"):
-            result.select_subtitle = take_next()
-        elif tok in ("--custom-proxy", "-x", "--proxy"):
-            result.proxy_url = take_next()
-        elif tok in ("-M", "--mux-after-done"):
-            val = take_next()
+        elif flag_low == "--key-text-file":
+            result.key_text_file = get_val()
+        elif flag_low == "--decryption-engine":
+            result.decryption_engine = get_val().upper()
+        elif flag_low in ("--decryption-binary-path", "--ffmpeg-binary-path"):
+            # Handled automatically by configured tool paths
+            get_val()
+        elif flag_low == "--save-name":
+            result.save_name = get_val()
+        elif flag_low == "--save-dir":
+            result.save_dir = get_val()
+        elif flag_low == "--tmp-dir":
+            result.tmp_dir = get_val()
+        elif flag in ("-sv", "--select-video") or flag_low == "--select-video":
+            result.select_video = get_val()
+        elif flag in ("-sa", "--select-audio") or flag_low == "--select-audio":
+            result.select_audio = get_val()
+        elif flag in ("-ss", "--select-subtitle") or flag_low == "--select-subtitle":
+            result.select_subtitle = get_val()
+        elif flag_low == "--sub-format":
+            result.sub_format = get_val().upper()
+        elif flag_low == "--thread-count":
+            raw_num = get_val()
+            if raw_num.isdigit():
+                result.thread_count = max(1, min(64, int(raw_num)))
+        elif flag_low == "--download-retry-count":
+            raw_num = get_val()
+            if raw_num.isdigit():
+                result.retry_count = max(0, min(20, int(raw_num)))
+        elif flag in ("-R", "--max-speed") or flag_low == "--max-speed":
+            result.max_speed = get_val()
+        elif flag in ("--custom-proxy", "-x", "--proxy") or flag_low == "--custom-proxy":
+            result.proxy_url = get_val()
+        elif flag_low == "--use-system-proxy":
+            result.use_system_proxy = (
+                _parse_bool(inline_val) if inline_val is not None else take_optional_bool(True)
+            )
+        elif flag_low == "--auto-select":
+            result.auto_select = (
+                _parse_bool(inline_val) if inline_val is not None else take_optional_bool(True)
+            )
+        elif flag_low == "--del-after-done":
+            result.del_after_done = (
+                _parse_bool(inline_val) if inline_val is not None else take_optional_bool(True)
+            )
+        elif flag_low == "--no-date-info":
+            result.no_date_info = (
+                _parse_bool(inline_val) if inline_val is not None else take_optional_bool(True)
+            )
+        elif flag_low == "--live-real-time-merge":
+            result.live_real_time_merge = (
+                _parse_bool(inline_val) if inline_val is not None else take_optional_bool(True)
+            )
+        elif flag_low == "--live-record-limit":
+            result.live_record_limit = get_val()
+        elif flag in ("-M", "--mux-after-done") or flag_low == "--mux-after-done":
+            val = get_val()
+            result.mux_enabled = True
             fmt_match = re.search(r"format=(mp4|mkv)", val, re.IGNORECASE)
             if fmt_match:
                 result.mux_format = fmt_match.group(1).lower()
             elif val.lower() in ("mp4", "mkv"):
                 result.mux_format = val.lower()
-        elif tok in ("-A", "--user-agent"):
-            ua = take_next()
+            muxer_match = re.search(r"muxer=(ffmpeg|mkvmerge)", val, re.IGNORECASE)
+            if muxer_match:
+                result.muxer = muxer_match.group(1).lower()
+            keep_match = re.search(r"keep=(true|false)", val, re.IGNORECASE)
+            if keep_match:
+                result.keep_temp_after_mux = keep_match.group(1).lower() == "true"
+        elif flag in ("-A", "--user-agent"):
+            ua = get_val()
             if ua:
                 result.headers.append(f"User-Agent: {ua}")
-        elif tok in ("-e", "--referer"):
-            ref = take_next()
+        elif flag in ("-e", "--referer"):
+            ref = get_val()
             if ref:
                 result.headers.append(f"Referer: {ref}")
-        elif tok in ("-b", "--cookie"):
-            ck = take_next()
+        elif flag in ("-b", "--cookie"):
+            ck = get_val()
             if ck:
                 result.headers.append(f"Cookie: {ck}")
         elif not tok.startswith("-") and not result.url:
             if tok.startswith(("http://", "https://")) or "." in tok:
                 result.url = tok
         elif result.source_kind == "n_m3u8dl_re":
-            # Preserve unrecognized N_m3u8DL-RE flags as extra args if they aren't curl-only
-            if tok not in ("--auto-select", "--no-date-info"):
-                result.extra_args.append(tok)
+            result.extra_args.append(tok)
 
         idx += 1
 
     if not result.url:
-        # Fallback regex extraction if URL was embedded unusually
         m = re.search(r'https?://[^\s"\']+', raw_text)
         if m:
             result.url = m.group(0)
@@ -188,7 +296,7 @@ def diagnose_failure(tool_kind: str, logs: list[str]) -> str:
         return "Stream or segment returned HTTP 404 Not Found — the playlist URL may have expired."
     if "failed to start" in low or "no such file or directory" in low:
         return "Tool binary could not be started — open Settings and click 'Auto-Install Missing Tools'."
-    if "invalid key" in low or "decrypt" in low and "error" in low:
+    if "invalid key" in low or ("decrypt" in low and "error" in low):
         return "Decryption failed — verify your KID:KEY format (32-hex:32-hex) and mp4decrypt path."
     if tool_kind == "ffmpeg" and ("invalid data found" in low or "moov atom not found" in low):
         return "FFmpeg could not read the input file — it may still be encrypted or corrupted."

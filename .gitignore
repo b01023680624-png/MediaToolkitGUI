@@ -1,0 +1,16 @@
+# Python & virtualenvs
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# PyInstaller build outputs
+build/
+dist/
+*.spec
+MediaToolkitGUI
+MediaToolkitGUI.exe
+
+# Downloaded CLI binaries (auto-installed via setup_tools.py / GUI)
+tools/*
+!tools/README.txt

@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=MediaToolkit GUI
+Comment=Unified GUI for N_m3u8DL-RE, FFmpeg, and mp4decrypt
+Exec=/home/antigravity/MediaToolkitGUI/START_LINUX.sh
+Path=/home/antigravity/MediaToolkitGUI
+Terminal=false
+Categories=AudioVideo;Video;Utility;

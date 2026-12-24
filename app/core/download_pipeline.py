@@ -404,7 +404,10 @@ def build_track_download_command(plan: DownloadPlan, track: TrackTask) -> tuple[
         mux_format=plan.mux_format,
         muxer=base.muxer,
         keep_temp_after_mux=base.keep_temp_after_mux,
-        del_after_done=True,
+        # CRITICAL: Always keep raw segments until our QueueManager verifies merge + mp4decrypt
+        # completely succeeded. Otherwise N_m3u8DL-RE deletes segments right after binary merge
+        # (before mp4decrypt finishes), causing Resume to re-download from 0% if paused mid-decrypt!
+        del_after_done=False,
         sub_format=base.sub_format,
         live_real_time_merge=base.live_real_time_merge,
         live_record_limit=base.live_record_limit,
@@ -435,6 +438,42 @@ def find_completed_track_file(plan: DownloadPlan, track: TrackTask) -> Path | No
     # Prefer the largest matching file (e.g. muxed mp4/mkv or merged track)
     candidates.sort(key=lambda f: f.stat().st_size, reverse=True)
     return candidates[0]
+
+
+def cleanup_track_tmp(plan: DownloadPlan, track: TrackTask) -> None:
+    """Safely delete a track's raw segment directory ONLY after merge & decryption succeeded."""
+    is_single_all = track.kind == "all" and len(plan.tracks) == 1
+    folder_name = plan.save_name if is_single_all else track.tmp_save_name
+    tmp_track_dir = plan.tmp_dir / folder_name
+    if tmp_track_dir.is_dir():
+        shutil.rmtree(tmp_track_dir, ignore_errors=True)
+
+
+def remove_incomplete_track_outputs(plan: DownloadPlan, track: TrackTask) -> None:
+    """Remove any partial/unverified output in tracks/ before re-running an incomplete track (keeps tmp/ segments!)."""
+    is_single_all = track.kind == "all" and len(plan.tracks) == 1
+    if is_single_all or not plan.tracks_dir.is_dir():
+        return
+    prefix = track.tmp_save_name
+    for p in plan.tracks_dir.iterdir():
+        if p.is_file() and p.name.startswith(prefix):
+            try:
+                p.unlink()
+            except OSError:
+                pass
+
+
+def stage_logs_indicate_failure(lines: list[str]) -> str:
+    """Detect N_m3u8DL-RE failure messages even when the process exits with code 0."""
+    for raw in reversed(lines):
+        low = raw.lower()
+        if "segment count check not pass" in low:
+            return raw.strip()
+        if "error: failed" in low or "error : failed" in low:
+            return "Download or decryption failed"
+        if "decrypt" in low and ("fail" in low or "error" in low):
+            return raw.strip()
+    return ""
 
 
 def track_has_leftover_failed_tmp(plan: DownloadPlan, track: TrackTask) -> bool:

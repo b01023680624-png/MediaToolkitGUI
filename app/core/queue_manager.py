@@ -19,8 +19,10 @@ from app.core.download_pipeline import (
     TrackTask,
     build_final_mux_command,
     build_track_download_command,
+    cleanup_track_tmp,
     find_completed_track_file,
-    track_has_leftover_failed_tmp,
+    remove_incomplete_track_outputs,
+    stage_logs_indicate_failure,
 )
 from app.core.runner import ProcessRunner
 
@@ -141,6 +143,7 @@ class QueueManager(QObject):
         self._job_map: dict[str, MediaJob] = {}
         self._runners: dict[str, ProcessRunner] = {}
         self._active_stage: dict[str, tuple[str, str]] = {}  # job_id -> ("track", track_id) | ("mux", final_path)
+        self._stage_logs: dict[str, list[str]] = {}
         self._pausing_ids: set[str] = set()
         self._paused = False
 
@@ -411,6 +414,9 @@ class QueueManager(QObject):
     def _launch_track_stage(self, job: MediaJob, track: TrackTask) -> None:
         plan = job.download_plan
         assert plan is not None
+        # Remove any stale/half-decrypted output in tracks/ for this incomplete track,
+        # while keeping ALL downloaded segments in tmp/ completely untouched!
+        remove_incomplete_track_outputs(plan, track)
         prog, args = build_track_download_command(plan, track)
         job.program = prog
         job.args = args
@@ -459,6 +465,7 @@ class QueueManager(QObject):
     ) -> None:
         runner = ProcessRunner(runner_kind, self)
         self._runners[job.job_id] = runner
+        self._stage_logs[job.job_id] = []
 
         is_resume = job.progress > 0 and "Resum" in job.detail
         job.status = JobStatus.RUNNING
@@ -499,6 +506,11 @@ class QueueManager(QObject):
         job.logs.append(line)
         if len(job.logs) > 5000:
             del job.logs[:1000]
+        stage_buf = self._stage_logs.get(job_id)
+        if stage_buf is not None:
+            stage_buf.append(line)
+            if len(stage_buf) > 1000:
+                del stage_buf[:250]
         self.job_log_appended.emit(job_id, line)
 
     def _on_progress(self, job_id: str, percent: float, detail: str) -> None:
@@ -553,6 +565,7 @@ class QueueManager(QObject):
         was_paused = job_id in self._pausing_ids
         self._pausing_ids.discard(job_id)
         stage = self._active_stage.pop(job_id, None)
+        stage_logs = self._stage_logs.pop(job_id, [])
 
         job = self._job_map.get(job_id)
         if not job:
@@ -593,7 +606,7 @@ class QueueManager(QObject):
 
         # Multi-stage DownloadPlan handling
         if job.download_plan is not None and stage is not None:
-            self._handle_plan_stage_finished(job, stage, exit_code)
+            self._handle_plan_stage_finished(job, stage, exit_code, stage_logs)
             return
 
         # Standard single-process job (FFmpeg / mp4decrypt)
@@ -606,7 +619,11 @@ class QueueManager(QObject):
             self._schedule()
 
     def _handle_plan_stage_finished(
-        self, job: MediaJob, stage: tuple[str, str], exit_code: int
+        self,
+        job: MediaJob,
+        stage: tuple[str, str],
+        exit_code: int,
+        stage_logs: list[str] | None = None,
     ) -> None:
         plan = job.download_plan
         assert plan is not None
@@ -619,14 +636,17 @@ class QueueManager(QObject):
                 return
 
             found_file = find_completed_track_file(plan, track)
-            has_leftover = track_has_leftover_failed_tmp(plan, track)
+            stage_err = stage_logs_indicate_failure(stage_logs or [])
 
-            if exit_code == 0 and found_file is not None and not has_leftover:
+            if exit_code == 0 and found_file is not None and not stage_err:
                 track.saved_file = str(found_file)
                 track.status = "completed"
                 track.progress = 100.0
                 track.error = ""
                 plan.save_state()
+
+                # ONLY clean up raw segments AFTER merge & decryption succeeded and track is safely saved!
+                cleanup_track_tmp(plan, track)
 
                 done_msg = f"--- Saved {track.label} ✓ ({found_file.name}) ---"
                 job.logs.append(done_msg)
@@ -641,9 +661,9 @@ class QueueManager(QObject):
 
             # Track failed or left incomplete segments! Preserve saved tracks + partial tmp segments.
             track.status = "failed"
-            track.error = (
-                "Incomplete segments left in temp folder"
-                if has_leftover
+            track.error = stage_err or (
+                "No merged output produced (incomplete segments)"
+                if found_file is None
                 else f"Exited with code {exit_code}"
             )
             plan.save_state()

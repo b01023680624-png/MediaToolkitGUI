@@ -51,3 +51,42 @@ def test_mp4decrypt_progress_parser() -> None:
     u2 = parser.feed("75%")
     assert u2 is not None
     assert u2.percent == 75.0
+
+
+def test_n_m3u8dl_sticky_merge_and_decrypt_on_windows_ascii_bars() -> None:
+    """Reproduce exact Windows N_m3u8DL-RE output during 6.93GB binary merge & mp4decrypt."""
+    parser = ProgressParser("n_m3u8dl_re")
+
+    u_dl = parser.feed(
+        "Vid 1920x1080 | 5361 Kbps | 25 ------------------------------ 1500/1916 78.29% 5.46GB/6.98GB6.21MBps00:05:20"
+    )
+    assert u_dl is not None
+    assert u_dl.percent == 78.29
+    assert "1500/1916" in u_dl.detail
+
+    # Glued Windows Binary merging line followed by repeated 100% redraws
+    u_merge = parser.feed(
+        "09:48:54.547 INFO : Binary merging...Vid 1920x1080 | 5361 Kbps | 25 ------------------------------ 1915/1916 99.95% 6.93GB/6.94GB7.18MBps00:00:00"
+    )
+    assert u_merge is not None
+    assert "Merging" in u_merge.detail
+
+    u_redraw1 = parser.feed(
+        "Vid 1920x1080 | 5361 Kbps | 25 ------------------------------1916/1916 100.00%6.93GB - 00:00:00"
+    )
+    assert u_redraw1 is not None
+    assert "Merging" in u_redraw1.detail
+
+    # Glued Windows MP4DECRYPT line followed by repeated 100% redraws
+    u_dec = parser.feed(
+        "09:51:59.060 INFO : Decrypting using MP4DECRYPT...Vid 1920x1080 | 5361 Kbps | 25 ------------------------------1916/1916 100.00%6.93GB - 00:00:00"
+    )
+    assert u_dec is not None
+    assert "Decrypting" in u_dec.detail
+
+    u_redraw2 = parser.feed(
+        "Vid 1920x1080 | 5361 Kbps | 25 ------------------------------1916/1916 100.00%6.93GB - 00:00:00"
+    )
+    assert u_redraw2 is not None
+    assert "Decrypting" in u_redraw2.detail
+

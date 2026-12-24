@@ -37,9 +37,9 @@ def strip_ansi(text: str) -> str:
 def split_cli_frames(text: str) -> list[str]:
     """Split glued Spectre.Console / N_m3u8DL-RE output chunks into clean readable frames."""
     cleaned = strip_ansi(text).replace("\r\n", "\n").replace("\r", "\n")
-    # Insert newlines before N_m3u8DL-RE timestamps ("01:26:06.434 INFO :") and progress bars ("Vid ... ━━━")
+    # Insert newlines before N_m3u8DL-RE timestamps ("01:26:06.434 INFO :") and progress bars ("Vid ... ━━━" or "---")
     cleaned = re.sub(r"(?<!\n)(\d{2}:\d{2}:\d{2}\.\d{3}\s+(?:INFO|WARN|ERROR|DEBUG)\s*:)", r"\n\1", cleaned)
-    cleaned = re.sub(r"(?<!\n)((?:Vid|Aud|Sub)\s+[^\n━]{0,40}━{3,})", r"\n\1", cleaned)
+    cleaned = re.sub(r"(?<!\n)((?:Vid|Aud|Sub)\s+(?:(?!--)[^\n━]){0,60}(?:━{3,}|-{5,}))", r"\n\1", cleaned)
     return [line.strip() for line in cleaned.split("\n") if line.strip()]
 
 
@@ -62,6 +62,8 @@ class ProgressParser:
         self.tool_kind = tool_kind.lower()
         self.total_duration_s: float | None = None
         self.last_percent: float = 0.0
+        self._sticky_phase: str = ""
+        self._last_size_label: str = ""
 
     def feed(self, raw_line: str) -> ProgressUpdate | None:
         """Process one or more output frames and return the latest ProgressUpdate if progress changed."""
@@ -107,11 +109,49 @@ class ProgressParser:
         return None
 
     def _parse_n_m3u8dl(self, line: str) -> ProgressUpdate | None:
+        lower = line.lower()
+
+        # Check explicit post-download / lifecycle stage messages FIRST so they are never
+        # masked by glued Spectre.Console 100% progress bar redraws!
+        if "start downloading" in lower:
+            self._sticky_phase = ""
+            self.last_percent = 0.0
+            return ProgressUpdate(percent=0.0, detail="Starting download...")
+        if "decrypting" in lower or ("decrypt" in lower and "info" in lower):
+            size_hint = f" ({self._last_size_label})" if self._last_size_label else ""
+            self._sticky_phase = f"Decrypting with mp4decrypt{size_hint} — please wait..."
+            return ProgressUpdate(percent=max(99.0, self.last_percent), detail=self._sticky_phase)
+        if "binary merging" in lower or "ffmpeg merging" in lower or "merging..." in lower:
+            size_hint = f" ({self._last_size_label})" if self._last_size_label else ""
+            self._sticky_phase = f"Merging downloaded segments{size_hint} — please wait..."
+            return ProgressUpdate(percent=max(99.0, self.last_percent), detail=self._sticky_phase)
+        if "muxing" in lower or "muxafterdone" in lower:
+            self._sticky_phase = "Muxing streams with FFmpeg..."
+            return ProgressUpdate(percent=max(99.0, self.last_percent), detail=self._sticky_phase)
+        if "loading url" in lower or "parsing streams" in lower:
+            return ProgressUpdate(percent=None, detail="Parsing stream playlist...")
+
         pct_match = PERCENT_RE.search(line)
         frac_match = FRACTION_RE.search(line)
         size_match = SIZE_PAIR_RE.search(line)
         speed_match = SPEED_RE.search(line)
         track_match = TRACK_RE.search(line)
+
+        if size_match:
+            self._last_size_label = size_match.group(1).replace(" ", "").split("/")[-1]
+        else:
+            single_size = re.search(r"(\d+(?:\.\d+)?\s*(?:MB|GB|MiB|GiB))(?![p/])", line, re.IGNORECASE)
+            if single_size:
+                self._last_size_label = single_size.group(1).replace(" ", "")
+
+        # While merging/decrypting/muxing, N_m3u8DL-RE keeps redrawing "1916/1916 100.00%".
+        # Keep the active merge/decrypt status visible instead of reverting to a frozen 100%!
+        if self._sticky_phase and pct_match:
+            pct = float(pct_match.group(1))
+            if pct >= 99.0:
+                return ProgressUpdate(percent=max(99.0, self.last_percent), detail=self._sticky_phase)
+            # A genuinely new lower-percentage stream started downloading
+            self._sticky_phase = ""
 
         # Find ETA after the percentage/speed, avoiding leading log timestamps
         eta_str = ""
@@ -145,7 +185,7 @@ class ProgressParser:
                 parts.append(eta_str)
             return ProgressUpdate(percent=pct, detail=" • ".join(parts))
 
-        if frac_match and "━" in line:
+        if frac_match and ("━" in line or "-----" in line):
             done, total = int(frac_match.group(1)), int(frac_match.group(2))
             if total > 0 and done <= total:
                 pct = max(0.0, min(100.0, (done / total) * 100.0))
@@ -155,17 +195,6 @@ class ProgressParser:
                     parts.append(speed_val)
                 return ProgressUpdate(percent=pct, detail=" • ".join(parts))
 
-        lower = line.lower()
-        if "loading url" in lower or "parsing streams" in lower:
-            return ProgressUpdate(percent=None, detail="Parsing stream playlist...")
-        if "start downloading" in lower:
-            return ProgressUpdate(percent=0.0, detail="Starting download...")
-        if "decrypt" in lower:
-            return ProgressUpdate(percent=self.last_percent, detail="Decrypting segments...")
-        if "binary merging" in lower or "merging" in lower:
-            return ProgressUpdate(percent=self.last_percent, detail="Merging segments...")
-        if "muxing" in lower or "muxafterdone" in lower:
-            return ProgressUpdate(percent=self.last_percent, detail="Muxing streams with FFmpeg...")
         return None
 
     def _parse_mp4decrypt(self, line: str) -> ProgressUpdate | None:

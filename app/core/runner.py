@@ -24,6 +24,7 @@ class ProcessRunner(QObject):
         self._buffer = ""
         self._canceled = False
         self._last_progress: tuple[float, str] | None = None
+        self._last_emitted_frame: str = ""
 
         self._process.readyReadStandardOutput.connect(self._on_ready_read)
         self._process.finished.connect(self._on_finished)
@@ -34,6 +35,7 @@ class ProcessRunner(QObject):
         self._canceled = False
         self._buffer = ""
         self._last_progress = None
+        self._last_emitted_frame = ""
         if working_dir:
             self._process.setWorkingDirectory(working_dir)
         self._process.start(program, args)
@@ -90,7 +92,10 @@ class ProcessRunner(QObject):
     def _emit_frame(self, cleaned: str) -> None:
         if not cleaned:
             return
-        self.output_received.emit(cleaned)
+        # Deduplicate identical consecutive Spectre.Console redraws (e.g. 2,000x "1916/1916 100%")
+        if cleaned != self._last_emitted_frame:
+            self._last_emitted_frame = cleaned
+            self.output_received.emit(cleaned)
         update = self.parser.feed(cleaned)
         if update is not None:
             pct = update.percent if update.percent is not None else -1.0

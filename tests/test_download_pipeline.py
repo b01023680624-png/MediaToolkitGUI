@@ -247,3 +247,61 @@ def test_real_partial_failure_never_redownloads_finished_video(
         assert not Path(plan.workspace_dir).exists()
     finally:
         httpd.shutdown()
+
+
+def test_track_command_preserves_segments_during_decrypt_and_detects_stage_errors(
+    tmp_path: Path,
+) -> None:
+    from app.core.download_pipeline import (
+        build_track_download_command,
+        cleanup_track_tmp,
+        remove_incomplete_track_outputs,
+        stage_logs_indicate_failure,
+    )
+
+    probed = parse_meta_json(
+        [
+            {"MediaType": None, "Resolution": "1920x1080", "Bandwidth": 5000000},
+            {"MediaType": "AUDIO", "GroupId": "a1", "Language": "en", "Name": "English"},
+        ]
+    )
+    plan = create_download_plan(
+        options=DownloaderOptions(
+            input_source="https://example.com/master.m3u8",
+            save_dir=str(tmp_path / "out"),
+            save_name="movie",
+        ),
+        n_m3u8dl_path="N_m3u8DL-RE",
+        ffmpeg_path="ffmpeg",
+        mp4decrypt_path="mp4decrypt",
+        probed=probed,
+        selected_video=probed.videos[0],
+        selected_audios=[probed.audios[0]],
+        selected_subtitles=[],
+    )
+
+    _prog, args = build_track_download_command(plan, plan.tracks[0])
+    idx = args.index("--del-after-done")
+    assert args[idx + 1] == "false"
+
+    # Simulate partial encrypted output in tracks/ + saved raw segments in tmp/
+    seg_dir = plan.tmp_dir / plan.tracks[0].tmp_save_name / "0_vid"
+    seg_dir.mkdir(parents=True)
+    seg_file = seg_dir / "0001.m4s"
+    seg_file.write_bytes(b"segment")
+    stale_out = plan.tracks_dir / f"{plan.tracks[0].tmp_save_name}.mp4"
+    stale_out.write_bytes(b"half-decrypted")
+
+    # Removing stale output before retry must NEVER delete raw segments in tmp/
+    remove_incomplete_track_outputs(plan, plan.tracks[0])
+    assert not stale_out.exists()
+    assert seg_file.is_file()
+
+    # Post-completion cleanup removes only that track's raw segment folder
+    cleanup_track_tmp(plan, plan.tracks[0])
+    assert not (plan.tmp_dir / plan.tracks[0].tmp_save_name).exists()
+
+    assert stage_logs_indicate_failure(["10:00:00.000 ERROR: Segment count check not pass, total: 10, downloaded: 8."])
+    assert stage_logs_indicate_failure(["10:00:00.000 ERROR: Failed"])
+    assert stage_logs_indicate_failure(["10:00:00.000 INFO : Done"]) == ""
+

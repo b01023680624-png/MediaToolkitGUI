@@ -58,11 +58,6 @@ class AppConfig:
     update_source: str = "b01023680624-png/MediaToolkitGUI"
     update_branch: str = "main"
     installed_commit: str = ""
-    clipboard_watch_enabled: bool = True
-    clipboard_auto_import: bool = False
-    local_api_enabled: bool = True
-    local_api_port: int = 47891
-    local_api_token: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -81,11 +76,6 @@ class AppConfig:
         theme = str(data.get("theme", "dark")).lower()
         if theme not in ("dark", "light"):
             theme = "dark"
-        try:
-            api_port = int(data.get("local_api_port", 47891))
-        except (TypeError, ValueError):
-            api_port = 47891
-        api_port = max(1024, min(65535, api_port))
         return cls(
             tools=tools,
             default_output_dir=str(
@@ -109,11 +99,6 @@ class AppConfig:
             ),
             update_branch=str(data.get("update_branch", "main") or "main"),
             installed_commit=str(data.get("installed_commit", "")),
-            clipboard_watch_enabled=bool(data.get("clipboard_watch_enabled", True)),
-            clipboard_auto_import=bool(data.get("clipboard_auto_import", False)),
-            local_api_enabled=bool(data.get("local_api_enabled", True)),
-            local_api_port=api_port,
-            local_api_token=str(data.get("local_api_token", "")),
         )
 
 

@@ -25,7 +25,6 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from app.core.browser_bridge import StreamImportPayload, looks_like_webpage_url
 from app.core.commands import (
     DownloaderOptions,
     build_n_m3u8dl_command,
@@ -92,7 +91,6 @@ class DownloaderTab(QWidget):
     cancel_requested = Signal(str)  # job_id
     view_logs_requested = Signal(str)  # job_id
     send_log_requested = Signal(str)  # job_id
-    open_in_browser_requested = Signal(str)  # webpage_url
 
     def __init__(self, config: AppConfig, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -161,20 +159,11 @@ class DownloaderTab(QWidget):
             file_filter="Manifests (*.m3u8 *.mpd *.ism *.xml);;All Files (*.*)",
             show_paste=True,
         )
-        self.open_browser_btn = QPushButton("Open in Browser")
-        self.open_browser_btn.setToolTip(
-            "Open this webpage in your browser so your extension can capture & send the stream back"
-        )
-        self.open_browser_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.open_browser_btn.clicked.connect(self._on_open_in_browser_clicked)
-        self.open_browser_btn.setVisible(False)
-
         self.load_streams_btn = QPushButton("Load Streams")
         self.load_streams_btn.setObjectName("PrimaryButton")
         self.load_streams_btn.setMinimumWidth(140)
         self.load_streams_btn.clicked.connect(self.load_available_streams)
         src_top.addWidget(self.url_picker, 1)
-        src_top.addWidget(self.open_browser_btn)
         src_top.addWidget(self.load_streams_btn)
         source_card.body_layout().addLayout(src_top)
 
@@ -672,49 +661,13 @@ class DownloaderTab(QWidget):
         if auto_probe and info and info.found and parsed.url.startswith(("http://", "https://")):
             self.load_available_streams()
 
-    def import_stream_payload(self, payload: StreamImportPayload) -> None:
-        """Apply a stream/command payload received from the browser extension or clipboard watcher."""
-        parsed = payload.to_parsed_command()
-        if not parsed.url:
-            return
-        self.open_browser_btn.setVisible(False)
-        self._apply_parsed_command(parsed, auto_probe=payload.auto_load_streams)
-        origin_lbl = "Browser Extension" if payload.source == "extension" else "Clipboard"
-        if not (self._probe_worker and self._probe_worker.isRunning()):
-            self.status_banner.setObjectName("InfoBanner")
-            self.status_banner.style().unpolish(self.status_banner)
-            self.status_banner.style().polish(self.status_banner)
-            self.status_banner_lbl.setObjectName("InfoText")
-            self.status_banner_lbl.setText(
-                f"Imported from {origin_lbl} ({payload.summary()}). Click 'Load Streams' if streams did not auto-load."
-            )
-            self.status_banner.setVisible(True)
-
-    def show_waiting_for_browser(self, page_url: str) -> None:
-        """Show inline banner confirming the webpage opened in the user's browser."""
-        self.status_banner.setObjectName("InfoBanner")
-        self.status_banner.style().unpolish(self.status_banner)
-        self.status_banner.style().polish(self.status_banner)
-        self.status_banner_lbl.setObjectName("InfoText")
-        self.status_banner_lbl.setText(
-            f"Opened in your browser ({page_url[:72]}). Waiting for your extension or clipboard copy to send the stream back..."
-        )
-        self.status_banner.setVisible(True)
-
-    def _on_open_in_browser_clicked(self) -> None:
-        url = self.url_picker.text().strip()
-        if url.lower().startswith(("http://", "https://")):
-            self.open_in_browser_requested.emit(url)
-
     def _on_url_changed(self, text: str) -> None:
         if self._parsing_guard:
             return
         parsed = parse_pasted_command(text)
         if parsed.detected and parsed.url:
-            self.open_browser_btn.setVisible(False)
             self._apply_parsed_command(parsed, auto_probe=True)
             return
-        self.open_browser_btn.setVisible(looks_like_webpage_url(text))
         if not text.strip():
             self.status_banner.setVisible(False)
             self.streams_card.setVisible(False)

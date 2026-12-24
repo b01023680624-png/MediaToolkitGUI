@@ -262,9 +262,6 @@ class CommandPreviewBox(SectionCard):
     def _copy(self) -> None:
         text = self.preview.toPlainText().strip()
         if text:
-            from app.core.browser_bridge import mark_internal_clipboard_text
-
-            mark_internal_clipboard_text(text)
             QApplication.clipboard().setText(text)
             self.copy_btn.setText("Copied!")
             QTimer.singleShot(1400, lambda: self.copy_btn.setText("Copy Command"))

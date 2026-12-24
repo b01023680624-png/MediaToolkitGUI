@@ -5,25 +5,18 @@ from __future__ import annotations
 from PySide6.QtCore import QThread, QUrl, Signal
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
-    QApplication,
     QCheckBox,
     QComboBox,
     QFormLayout,
     QHBoxLayout,
     QLabel,
-    QLineEdit,
     QMessageBox,
-    QPlainTextEdit,
     QPushButton,
     QSpinBox,
     QVBoxLayout,
     QWidget,
 )
 
-from app.core.browser_bridge import (
-    build_extension_snippet,
-    mark_internal_clipboard_text,
-)
 from app.core.config import ConfigManager
 from app.core.installer import install_missing_tools
 from app.core.tools import TOOL_CATALOG, ToolInfo
@@ -157,75 +150,6 @@ class SettingsTab(QWidget):
 
         layout.addWidget(tools_card)
 
-        # Browser Extension Bridge & Smart Clipboard Watcher Card
-        bridge_card = SectionCard(
-            "Browser Extension Bridge & Smart Clipboard Watcher",
-            "Receive stream URLs, headers, and CLI commands directly from your browser extension (127.0.0.1) or automatically when copied to clipboard.",
-        )
-
-        bridge_hdr = QHBoxLayout()
-        bridge_hdr.setSpacing(8)
-        self.bridge_status_pill = StatusPill("Bridge Stopped", "muted")
-        self.bridge_status_lbl = QLabel("")
-        self.bridge_status_lbl.setObjectName("MutedLabel")
-        self.bridge_status_lbl.setWordWrap(True)
-        bridge_hdr.addWidget(self.bridge_status_pill)
-        bridge_hdr.addWidget(self.bridge_status_lbl, 1)
-        bridge_card.body_layout().addLayout(bridge_hdr)
-
-        b_form = QFormLayout()
-        b_form.setSpacing(10)
-
-        self.clip_watch_chk = QCheckBox(
-            "Watch clipboard for copied N_m3u8DL-RE commands, curl commands, and .m3u8 / .mpd URLs"
-        )
-        self.clip_auto_import_chk = QCheckBox(
-            "Auto-import clipboard matches immediately (skip confirmation banner and run Load Streams)"
-        )
-        self.local_api_chk = QCheckBox(
-            "Enable Local Browser Extension HTTP Bridge (loopback 127.0.0.1 only)"
-        )
-
-        port_token_row = QHBoxLayout()
-        port_token_row.setSpacing(8)
-        self.api_port_spin = QSpinBox()
-        self.api_port_spin.setRange(1024, 65535)
-        self.api_port_spin.setMinimumWidth(110)
-        self.api_port_spin.valueChanged.connect(self._refresh_snippet_preview)
-
-        self.api_token_edit = QLineEdit()
-        self.api_token_edit.setPlaceholderText("Optional X-MediaToolkit-Token secret (leave blank for local-only)")
-        self.api_token_edit.textChanged.connect(self._refresh_snippet_preview)
-
-        port_token_row.addWidget(QLabel("Port:"))
-        port_token_row.addWidget(self.api_port_spin)
-        port_token_row.addWidget(QLabel("Token:"))
-        port_token_row.addWidget(self.api_token_edit, 1)
-
-        b_form.addRow("Clipboard Watcher:", self.clip_watch_chk)
-        b_form.addRow("", self.clip_auto_import_chk)
-        b_form.addRow("Local API Bridge:", self.local_api_chk)
-        b_form.addRow("Endpoint Config:", port_token_row)
-        bridge_card.body_layout().addLayout(b_form)
-
-        snip_hdr = QHBoxLayout()
-        snip_lbl = QLabel("Extension JS Snippet (POST /api/import & /api/update-link):")
-        snip_lbl.setObjectName("MutedLabel")
-        self.copy_snippet_btn = QPushButton("Copy JS Snippet")
-        self.copy_snippet_btn.clicked.connect(self._copy_extension_snippet)
-        snip_hdr.addWidget(snip_lbl, 1)
-        snip_hdr.addWidget(self.copy_snippet_btn)
-        bridge_card.body_layout().addLayout(snip_hdr)
-
-        self.snippet_box = QPlainTextEdit()
-        self.snippet_box.setObjectName("CodeBox")
-        self.snippet_box.setReadOnly(True)
-        self.snippet_box.setMinimumHeight(176)
-        self.snippet_box.setMaximumHeight(196)
-        bridge_card.body_layout().addWidget(self.snippet_box)
-
-        layout.addWidget(bridge_card)
-
         # Preferences Card
         prefs_card = SectionCard("Default Workflow Preferences")
         form = QFormLayout()
@@ -283,39 +207,6 @@ class SettingsTab(QWidget):
             self.mux_fmt_combo.setCurrentIndex(idx)
         self.del_temp_chk.setChecked(cfg.delete_temp_after_done)
         self.overwrite_chk.setChecked(cfg.overwrite_existing)
-        self.clip_watch_chk.setChecked(cfg.clipboard_watch_enabled)
-        self.clip_auto_import_chk.setChecked(cfg.clipboard_auto_import)
-        self.local_api_chk.setChecked(cfg.local_api_enabled)
-        self.api_port_spin.setValue(cfg.local_api_port)
-        self.api_token_edit.setText(cfg.local_api_token)
-        self._refresh_snippet_preview()
-
-    def update_bridge_status(self, running: bool, port: int, error: str = "") -> None:
-        if running:
-            self.bridge_status_pill.set_status(f"Listening :{port}", "ok")
-            self.bridge_status_lbl.setText(
-                f"Ready at http://127.0.0.1:{port}/api/import  (GET /api/status, POST /api/import, POST /api/update-link)"
-            )
-        elif error:
-            self.bridge_status_pill.set_status("Port Error", "error")
-            self.bridge_status_lbl.setText(f"Could not bind 127.0.0.1:{port}: {error}")
-        else:
-            self.bridge_status_pill.set_status("Bridge Off", "muted")
-            self.bridge_status_lbl.setText("Local browser extension HTTP bridge is disabled.")
-
-    def _refresh_snippet_preview(self) -> None:
-        self.snippet_box.setPlainText(
-            build_extension_snippet(self.api_port_spin.value(), self.api_token_edit.text().strip())
-        )
-
-    def _copy_extension_snippet(self) -> None:
-        txt = self.snippet_box.toPlainText()
-        if txt:
-            mark_internal_clipboard_text(txt)
-            clip = QApplication.clipboard()
-            if clip is not None:
-                clip.setText(txt)
-            self.saved_label.setText("Copied extension JS snippet to clipboard.")
 
     def update_tool_statuses(self, tools: dict[str, ToolInfo]) -> None:
         self._latest_tools = tools
@@ -396,11 +287,6 @@ class SettingsTab(QWidget):
         cfg.default_mux_format = self.mux_fmt_combo.currentText()
         cfg.delete_temp_after_done = self.del_temp_chk.isChecked()
         cfg.overwrite_existing = self.overwrite_chk.isChecked()
-        cfg.clipboard_watch_enabled = self.clip_watch_chk.isChecked()
-        cfg.clipboard_auto_import = self.clip_auto_import_chk.isChecked()
-        cfg.local_api_enabled = self.local_api_chk.isChecked()
-        cfg.local_api_port = self.api_port_spin.value()
-        cfg.local_api_token = self.api_token_edit.text().strip()
 
         self.config_manager.save()
         self.settings_saved.emit()

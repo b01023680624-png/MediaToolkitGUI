@@ -386,10 +386,8 @@ class QueueManager(QObject):
         if not self._paused:
             self._schedule()
 
-    def update_job_source_and_resume(
-        self, job_id: str, new_source_or_cmd: str, auto_resume: bool = True
-    ) -> str:
-        """Update expired URL/headers/keys on a paused/failed DownloadPlan job and optionally resume it."""
+    def update_job_source_and_resume(self, job_id: str, new_source_or_cmd: str) -> str:
+        """Update expired URL/headers/keys on a paused/failed DownloadPlan job and resume it."""
         job = self._job_map.get(job_id)
         if not job or job.download_plan is None:
             raise ValueError("This job does not have a resumable download plan.")
@@ -397,13 +395,7 @@ class QueueManager(QObject):
             raise ValueError("Pause the job first before updating its stream link.")
         summary = job.download_plan.update_source_from_text(new_source_or_cmd)
         self._append_job_log(job, f"--- Updated stream source ({summary}) while keeping saved files ---")
-        if auto_resume:
-            self.resume_job(job_id)
-        else:
-            job.detail = f"Updated stream link ({summary}) — click Resume to continue"
-            self.save_persisted_jobs()
-            self.job_updated.emit(job_id)
-            self.queue_changed.emit()
+        self.resume_job(job_id)
         return summary
 
     def update_job_tracks(

@@ -54,10 +54,32 @@ class MediaJob:
     created_at: str = field(default_factory=lambda: datetime.now().strftime("%H:%M:%S"))
     logs: list[str] = field(default_factory=list)
     download_plan: DownloadPlan | None = None
+    active_phase: str = ""  # "" | "downloading" | "merging" | "decrypting" | "muxing"
+    log_file: str = ""
 
     @property
     def command_preview(self) -> str:
         return format_command(self.program, self.args)
+
+    @property
+    def is_critical_phase(self) -> bool:
+        """True while the job is actively decrypting, binary-merging, or muxing."""
+        if self.status != JobStatus.RUNNING:
+            return False
+        if self.tool_kind == "mp4decrypt":
+            return True
+        return self.active_phase in ("decrypting", "merging", "muxing")
+
+    @property
+    def critical_phase_label(self) -> str:
+        """Human-friendly label for the active critical phase."""
+        if self.tool_kind == "mp4decrypt" or self.active_phase == "decrypting":
+            return "Decrypting"
+        if self.active_phase == "merging":
+            return "Merging"
+        if self.active_phase == "muxing":
+            return "Muxing"
+        return ""
 
     @property
     def can_mux_partial(self) -> bool:
@@ -82,7 +104,8 @@ class MediaJob:
             "detail": self.detail,
             "exit_code": self.exit_code,
             "created_at": self.created_at,
-            "logs": self.logs[-120:],
+            "logs": self.logs[-250:],
+            "log_file": self.log_file,
             "download_plan": self.download_plan.to_dict() if self.download_plan else None,
         }
 
@@ -104,6 +127,18 @@ class MediaJob:
         plan = DownloadPlan.from_dict(plan_raw) if isinstance(plan_raw, dict) else None
         progress = plan.overall_progress() if plan is not None else float(data.get("progress", 0.0))
 
+        log_file = str(data.get("log_file", ""))
+        logs = list(data.get("logs", []))
+        if log_file:
+            lf = Path(log_file)
+            if lf.is_file():
+                try:
+                    file_lines = lf.read_text(encoding="utf-8", errors="replace").splitlines()
+                    if file_lines:
+                        logs = file_lines[-4000:]
+                except OSError:
+                    pass
+
         return cls(
             job_id=str(data.get("job_id", uuid.uuid4().hex[:8])),
             title=str(data.get("title", "Restored Job")),
@@ -117,8 +152,9 @@ class MediaJob:
             detail=detail,
             exit_code=data.get("exit_code"),
             created_at=str(data.get("created_at", "")),
-            logs=list(data.get("logs", [])),
+            logs=logs,
             download_plan=plan,
+            log_file=log_file,
         )
 
 
@@ -151,6 +187,12 @@ class QueueManager(QObject):
             self.load_persisted_jobs()
 
     @property
+    def logs_dir(self) -> Path | None:
+        if self._state_path is None:
+            return None
+        return self._state_path.parent / "logs"
+
+    @property
     def max_concurrent(self) -> int:
         return self._max_concurrent
 
@@ -174,12 +216,94 @@ class QueueManager(QObject):
     def queued_count(self) -> int:
         return sum(1 for j in self._jobs if j.status == JobStatus.QUEUED)
 
+    def critical_active_jobs(self) -> list[MediaJob]:
+        """Return currently running jobs that are actively decrypting, merging, or muxing."""
+        return [j for j in self._jobs if j.is_critical_phase]
+
+    def pause_all_for_exit(self) -> None:
+        """Pause all running/queued jobs cleanly so saved tracks and segments can be resumed next launch."""
+        self._paused = True
+        for job in list(self._jobs):
+            if job.status in (JobStatus.QUEUED, JobStatus.RUNNING):
+                self.pause_job(job.job_id)
+        self.save_persisted_jobs()
+
+    def _ensure_job_log_file(self, job: MediaJob) -> Path | None:
+        ldir = self.logs_dir
+        if ldir is None:
+            return None
+        try:
+            ldir.mkdir(parents=True, exist_ok=True)
+            if not job.log_file:
+                stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+                job.log_file = str(ldir / f"{stamp}_{job.job_id}.log")
+                self._prune_old_logs(ldir, keep=60)
+            return Path(job.log_file)
+        except OSError:
+            return None
+
+    def _prune_old_logs(self, ldir: Path, keep: int = 60) -> None:
+        try:
+            files = sorted(
+                (p for p in ldir.glob("*.log") if p.is_file()),
+                key=lambda p: p.stat().st_mtime,
+                reverse=True,
+            )
+            for old in files[keep:]:
+                try:
+                    old.unlink()
+                except OSError:
+                    pass
+        except OSError:
+            pass
+
+    def _append_job_log(self, job: MediaJob, line: str) -> None:
+        job.logs.append(line)
+        if len(job.logs) > 5000:
+            del job.logs[:1000]
+        lf = self._ensure_job_log_file(job)
+        if lf is not None:
+            try:
+                with lf.open("a", encoding="utf-8", errors="replace") as fh:
+                    fh.write(line + "\n")
+            except OSError:
+                pass
+        self.job_log_appended.emit(job.job_id, line)
+
+    def export_job_report(self, job_id: str) -> str:
+        """Build a clean, shareable diagnostic report for a job (metadata + track states + logs)."""
+        from app.version import APP_NAME, APP_VERSION
+
+        job = self._job_map.get(job_id)
+        if not job:
+            return ""
+
+        lines = [
+            f"=== {APP_NAME} v{APP_VERSION} — Job Diagnostic Report ===",
+            f"Exported: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}",
+            f"Job:      {job.title} (ID: {job.job_id})",
+            f"Tool:     {job.tool_kind}",
+            f"Status:   {job.status.value} ({job.progress:.1f}%)",
+            f"Detail:   {job.detail}",
+        ]
+        if job.active_phase:
+            lines.append(f"Phase:    {job.active_phase}")
+        if job.log_file:
+            lines.append(f"Log File: {job.log_file}")
+        if job.download_plan is not None:
+            lines.append(f"Tracks:   {job.download_plan.track_summary_text()}")
+            lines.append(f"Save Dir: {job.download_plan.save_dir}")
+        lines.append(f"Command:  {job.command_preview}")
+        lines.append("=" * 64)
+        lines.extend(job.logs)
+        return "\n".join(lines) + "\n"
+
     def save_persisted_jobs(self) -> None:
         if self._state_path is None:
             return
         try:
             self._state_path.parent.mkdir(parents=True, exist_ok=True)
-            # Persist unfinished jobs + most recent 30 jobs
+            # Persist unfinished jobs + most recent 50 jobs
             payload = [j.to_persist_dict() for j in self._jobs[-50:]]
             with self._state_path.open("w", encoding="utf-8") as fh:
                 json.dump(payload, fh, indent=2)
@@ -206,6 +330,7 @@ class QueueManager(QObject):
     def add_job(self, job: MediaJob, auto_start: bool = True) -> MediaJob:
         self._jobs.append(job)
         self._job_map[job.job_id] = job
+        self._ensure_job_log_file(job)
         self.save_persisted_jobs()
         self.job_added.emit(job.job_id)
         self.queue_changed.emit()
@@ -254,9 +379,7 @@ class QueueManager(QObject):
         job.status = JobStatus.QUEUED
         job.exit_code = None
         job.detail = "Resuming..."
-        line = "--- Resuming job (keeping completed tracks & saved segments) ---"
-        job.logs.append(line)
-        self.job_log_appended.emit(job_id, line)
+        self._append_job_log(job, "--- Resuming job (keeping completed tracks & saved segments) ---")
         self.save_persisted_jobs()
         self.job_updated.emit(job_id)
         self.queue_changed.emit()
@@ -271,9 +394,7 @@ class QueueManager(QObject):
         if job.status == JobStatus.RUNNING:
             raise ValueError("Pause the job first before updating its stream link.")
         summary = job.download_plan.update_source_from_text(new_source_or_cmd)
-        msg = f"--- Updated stream source ({summary}) while keeping saved files ---"
-        job.logs.append(msg)
-        self.job_log_appended.emit(job_id, msg)
+        self._append_job_log(job, f"--- Updated stream source ({summary}) while keeping saved files ---")
         self.resume_job(job_id)
         return summary
 
@@ -288,9 +409,7 @@ class QueueManager(QObject):
         if not completed:
             raise ValueError("No completed tracks are saved on disk yet.")
 
-        line = f"--- Muxing {len(completed)} completed track(s) downloaded so far ---"
-        job.logs.append(line)
-        self.job_log_appended.emit(job_id, line)
+        self._append_job_log(job, f"--- Muxing {len(completed)} completed track(s) downloaded so far ---")
         self._launch_mux_stage(job, tracks_to_mux=completed)
 
     def cancel_job(self, job_id: str) -> None:
@@ -328,17 +447,21 @@ class QueueManager(QObject):
         job.progress = 0.0
         job.exit_code = None
         job.detail = "Re-queued"
-        job.logs.append("--- Retrying job ---")
+        self._append_job_log(job, "--- Retrying job ---")
         self.save_persisted_jobs()
         self.job_updated.emit(job_id)
         self.queue_changed.emit()
         if not self._paused:
             self._schedule()
 
-    def remove_job(self, job_id: str) -> bool:
+    def remove_job(self, job_id: str, delete_workspace: bool = False) -> bool:
         job = self._job_map.get(job_id)
-        if not job or job.status == JobStatus.RUNNING:
+        if not job or job.status == JobStatus.RUNNING or job.is_critical_phase:
             return False
+        if delete_workspace and job.download_plan is not None:
+            ws = Path(job.download_plan.workspace_dir)
+            if ws.exists():
+                shutil.rmtree(ws, ignore_errors=True)
         self._jobs = [j for j in self._jobs if j.job_id != job_id]
         self._job_map.pop(job_id, None)
         self.save_persisted_jobs()
@@ -426,11 +549,11 @@ class QueueManager(QObject):
         plan.save_state()
 
         self._active_stage[job.job_id] = ("track", track.track_id)
+        job.active_phase = "downloading"
         done_count = len(plan.completed_tracks())
         total_count = len(plan.tracks)
         step_msg = f"--- Stage [{done_count + 1}/{total_count}]: Downloading {track.label} ---"
-        job.logs.append(step_msg)
-        self.job_log_appended.emit(job.job_id, step_msg)
+        self._append_job_log(job, step_msg)
         job.detail = f"Downloading {track.label}..."
         self._start_single_process(job, "n_m3u8dl_re", prog, args, plan.save_dir)
 
@@ -449,9 +572,9 @@ class QueueManager(QObject):
         plan.save_state()
 
         self._active_stage[job.job_id] = ("mux", str(final_path))
+        job.active_phase = "muxing"
         msg = f"--- Final Stage: Muxing {len(selected)} track(s) -> {final_path.name} ---"
-        job.logs.append(msg)
-        self.job_log_appended.emit(job.job_id, msg)
+        self._append_job_log(job, msg)
         job.detail = f"Muxing {len(selected)} track(s) with FFmpeg..."
         self._start_single_process(job, "ffmpeg", prog, args, plan.save_dir)
 
@@ -469,17 +592,18 @@ class QueueManager(QObject):
 
         is_resume = job.progress > 0 and "Resum" in job.detail
         job.status = JobStatus.RUNNING
+        if runner_kind == "mp4decrypt":
+            job.active_phase = "decrypting"
         if not is_resume and job.download_plan is None:
             job.progress = -1.0 if runner_kind == "n_m3u8dl_re" else 0.0
-            job.detail = "Starting..."
+            job.detail = "Decrypting..." if runner_kind == "mp4decrypt" else "Starting..."
         elif job.download_plan is not None:
             job.progress = job.download_plan.overall_progress()
             if job.progress <= 0:
                 job.progress = -1.0
 
         header_line = f"$ {format_command(program, args)}"
-        job.logs.append(header_line)
-        self.job_log_appended.emit(job.job_id, header_line)
+        self._append_job_log(job, header_line)
         self.save_persisted_jobs()
         self.job_updated.emit(job.job_id)
         self.queue_changed.emit()
@@ -490,6 +614,9 @@ class QueueManager(QObject):
         runner.progress_updated.connect(
             lambda pct, detail, jid=job.job_id: self._on_progress(jid, pct, detail)
         )
+        runner.phase_changed.connect(
+            lambda phase, jid=job.job_id: self._on_phase_changed(jid, phase)
+        )
         runner.error_occurred.connect(
             lambda msg, jid=job.job_id: self._on_error(jid, msg)
         )
@@ -499,19 +626,24 @@ class QueueManager(QObject):
 
         runner.start(program, args, working_dir=working_dir)
 
+    def _on_phase_changed(self, job_id: str, phase: str) -> None:
+        job = self._job_map.get(job_id)
+        if not job or job.status != JobStatus.RUNNING:
+            return
+        if phase and phase != job.active_phase:
+            job.active_phase = phase
+            self.job_updated.emit(job_id)
+
     def _on_output(self, job_id: str, line: str) -> None:
         job = self._job_map.get(job_id)
         if not job:
             return
-        job.logs.append(line)
-        if len(job.logs) > 5000:
-            del job.logs[:1000]
         stage_buf = self._stage_logs.get(job_id)
         if stage_buf is not None:
             stage_buf.append(line)
             if len(stage_buf) > 1000:
                 del stage_buf[:250]
-        self.job_log_appended.emit(job_id, line)
+        self._append_job_log(job, line)
 
     def _on_progress(self, job_id: str, percent: float, detail: str) -> None:
         job = self._job_map.get(job_id)
@@ -552,9 +684,8 @@ class QueueManager(QObject):
         if not job or job_id in self._pausing_ids:
             return
         err_line = f"[ERROR] {message}"
-        job.logs.append(err_line)
         job.detail = message
-        self.job_log_appended.emit(job_id, err_line)
+        self._append_job_log(job, err_line)
         self.job_updated.emit(job_id)
 
     def _on_finished(self, job_id: str, exit_code: int, was_canceled: bool) -> None:
@@ -574,6 +705,7 @@ class QueueManager(QObject):
             return
 
         job.exit_code = exit_code
+        job.active_phase = ""
 
         # Handle Pause or Cancel first (works identically for single or multi-stage jobs!)
         if was_paused:
@@ -649,8 +781,7 @@ class QueueManager(QObject):
                 cleanup_track_tmp(plan, track)
 
                 done_msg = f"--- Saved {track.label} ✓ ({found_file.name}) ---"
-                job.logs.append(done_msg)
-                self.job_log_appended.emit(job.job_id, done_msg)
+                self._append_job_log(job, done_msg)
                 job.progress = plan.overall_progress()
                 self.save_persisted_jobs()
                 self.job_updated.emit(job.job_id)
@@ -703,6 +834,7 @@ class QueueManager(QObject):
 
     def _mark_job_completed(self, job: MediaJob, detail: str) -> None:
         job.status = JobStatus.COMPLETED
+        job.active_phase = ""
         job.progress = 100.0
         job.detail = detail
         self._finish_status_log(job)
@@ -710,8 +842,7 @@ class QueueManager(QObject):
 
     def _finish_status_log(self, job: MediaJob) -> None:
         summary = f"--- Process finished: {job.detail} ---"
-        job.logs.append(summary)
-        self.job_log_appended.emit(job.job_id, summary)
+        self._append_job_log(job, summary)
         self.save_persisted_jobs()
         self.job_updated.emit(job.job_id)
         self.queue_changed.emit()

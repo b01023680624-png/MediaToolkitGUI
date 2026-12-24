@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import time
+
 from PySide6.QtCore import QObject, QProcess, Signal
 
-from app.core.progress import ProgressParser, split_cli_frames
+from app.core.progress import ProgressParser, is_progress_bar_line, split_cli_frames
 
 
 class ProcessRunner(QObject):
@@ -12,6 +14,7 @@ class ProcessRunner(QObject):
 
     output_received = Signal(str)
     progress_updated = Signal(float, str)  # (percent or -1 if indeterminate, detail)
+    phase_changed = Signal(str)  # "" | "downloading" | "merging" | "decrypting" | "muxing"
     finished = Signal(int, bool)  # (exit_code, was_canceled)
     error_occurred = Signal(str)
 
@@ -25,6 +28,9 @@ class ProcessRunner(QObject):
         self._canceled = False
         self._last_progress: tuple[float, str] | None = None
         self._last_emitted_frame: str = ""
+        self._last_phase: str = ""
+        self._last_prog_log_time: float = 0.0
+        self._last_prog_log_pct: float = -10.0
 
         self._process.readyReadStandardOutput.connect(self._on_ready_read)
         self._process.finished.connect(self._on_finished)
@@ -36,6 +42,9 @@ class ProcessRunner(QObject):
         self._buffer = ""
         self._last_progress = None
         self._last_emitted_frame = ""
+        self._last_phase = ""
+        self._last_prog_log_time = 0.0
+        self._last_prog_log_pct = -10.0
         if working_dir:
             self._process.setWorkingDirectory(working_dir)
         self._process.start(program, args)
@@ -52,7 +61,10 @@ class ProcessRunner(QObject):
     def is_running(self) -> bool:
         return self._process.state() != QProcess.ProcessState.NotRunning
 
-    def _emit_progress(self, pct: float, detail: str) -> None:
+    def _emit_progress(self, pct: float, detail: str, phase: str = "") -> None:
+        if phase and phase != self._last_phase:
+            self._last_phase = phase
+            self.phase_changed.emit(phase)
         key = (round(pct, 1), detail)
         if key == self._last_progress:
             return
@@ -87,19 +99,31 @@ class ProcessRunner(QObject):
             update = self.parser.feed(self._buffer)
             if update is not None:
                 pct = update.percent if update.percent is not None else -1.0
-                self._emit_progress(pct, update.detail)
+                self._emit_progress(pct, update.detail, update.phase)
 
     def _emit_frame(self, cleaned: str) -> None:
         if not cleaned:
             return
-        # Deduplicate identical consecutive Spectre.Console redraws (e.g. 2,000x "1916/1916 100%")
-        if cleaned != self._last_emitted_frame:
-            self._last_emitted_frame = cleaned
-            self.output_received.emit(cleaned)
         update = self.parser.feed(cleaned)
         if update is not None:
             pct = update.percent if update.percent is not None else -1.0
-            self._emit_progress(pct, update.detail)
+            self._emit_progress(pct, update.detail, update.phase)
+
+        # Keep logs readable & compact: never drop INFO/WARN/ERROR/command lines,
+        # but throttle repetitive progress-bar tick spam to every ~2s or >=2% jump!
+        if cleaned == self._last_emitted_frame:
+            return
+        if is_progress_bar_line(cleaned):
+            now = time.monotonic()
+            pct_now = update.percent if (update and update.percent is not None) else self._last_prog_log_pct
+            jumped = abs(pct_now - self._last_prog_log_pct) >= 2.0 or pct_now >= 100.0
+            if not jumped and (now - self._last_prog_log_time) < 2.0:
+                return
+            self._last_prog_log_time = now
+            self._last_prog_log_pct = pct_now
+
+        self._last_emitted_frame = cleaned
+        self.output_received.emit(cleaned)
 
     def _on_finished(self, exit_code: int, _exit_status: QProcess.ExitStatus) -> None:
         if self._buffer.strip():

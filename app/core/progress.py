@@ -43,6 +43,52 @@ def split_cli_frames(text: str) -> list[str]:
     return [line.strip() for line in cleaned.split("\n") if line.strip()]
 
 
+PROGRESS_BAR_LINE_RE = re.compile(
+    r"^(?:Vid|Aud|Sub)\s+.*(?:━{3,}|-{5,})|^frame=\s*\d+.*time=\d{2}:\d{2}:\d{2}",
+    re.IGNORECASE,
+)
+LOG_TIMESTAMP_LEVEL_RE = re.compile(r"^\d{2}:\d{2}:\d{2}(?:\.\d{3})?\s+(INFO|WARN|ERROR|DEBUG)\s*:", re.IGNORECASE)
+
+
+def is_progress_bar_line(line: str) -> bool:
+    """Return True if a line is a noisy live progress-bar tick rather than a lifecycle/event message."""
+    stripped = line.strip()
+    if not stripped:
+        return False
+    if LOG_TIMESTAMP_LEVEL_RE.match(stripped):
+        return False
+    return bool(PROGRESS_BAR_LINE_RE.match(stripped))
+
+
+def classify_log_line(line: str) -> str:
+    """Classify a log line into 'command' | 'stage' | 'error' | 'warn' | 'info' | 'progress' | 'other'."""
+    stripped = line.strip()
+    if not stripped:
+        return "other"
+    if stripped.startswith("$ "):
+        return "command"
+    if stripped.startswith("--- ") and stripped.endswith(" ---"):
+        return "stage"
+    if is_progress_bar_line(stripped):
+        return "progress"
+    low = stripped.lower()
+    if (
+        stripped.startswith("[ERROR]")
+        or " error:" in low
+        or " error :" in low
+        or low.startswith("error:")
+        or "failed" in low
+        or "segment count check not pass" in low
+        or "traceback" in low
+    ):
+        return "error"
+    if " warn " in low or " warn:" in low or low.startswith("warn"):
+        return "warn"
+    if " info " in low or " info:" in low or low.startswith("info"):
+        return "info"
+    return "other"
+
+
 def hms_to_seconds(hours: str, minutes: str, seconds: str) -> float:
     return int(hours) * 3600.0 + int(minutes) * 60.0 + float(seconds)
 
@@ -53,16 +99,18 @@ class ProgressUpdate:
 
     percent: float | None = None
     detail: str = ""
+    phase: str = ""  # "" | "downloading" | "merging" | "decrypting" | "muxing"
 
 
 class ProgressParser:
-    """Stateful parser tracking duration and live progress for a single tool job."""
+    """Stateful parser tracking duration, active phase, and live progress for a single tool job."""
 
     def __init__(self, tool_kind: str) -> None:
         self.tool_kind = tool_kind.lower()
         self.total_duration_s: float | None = None
         self.last_percent: float = 0.0
         self._sticky_phase: str = ""
+        self._sticky_phase_key: str = ""
         self._last_size_label: str = ""
 
     def feed(self, raw_line: str) -> ProgressUpdate | None:
@@ -115,19 +163,35 @@ class ProgressParser:
         # masked by glued Spectre.Console 100% progress bar redraws!
         if "start downloading" in lower:
             self._sticky_phase = ""
+            self._sticky_phase_key = "downloading"
             self.last_percent = 0.0
-            return ProgressUpdate(percent=0.0, detail="Starting download...")
+            return ProgressUpdate(percent=0.0, detail="Starting download...", phase="downloading")
         if "decrypting" in lower or ("decrypt" in lower and "info" in lower):
             size_hint = f" ({self._last_size_label})" if self._last_size_label else ""
             self._sticky_phase = f"Decrypting with mp4decrypt{size_hint} — please wait..."
-            return ProgressUpdate(percent=max(99.0, self.last_percent), detail=self._sticky_phase)
+            self._sticky_phase_key = "decrypting"
+            return ProgressUpdate(
+                percent=max(99.0, self.last_percent),
+                detail=self._sticky_phase,
+                phase="decrypting",
+            )
         if "binary merging" in lower or "ffmpeg merging" in lower or "merging..." in lower:
             size_hint = f" ({self._last_size_label})" if self._last_size_label else ""
             self._sticky_phase = f"Merging downloaded segments{size_hint} — please wait..."
-            return ProgressUpdate(percent=max(99.0, self.last_percent), detail=self._sticky_phase)
+            self._sticky_phase_key = "merging"
+            return ProgressUpdate(
+                percent=max(99.0, self.last_percent),
+                detail=self._sticky_phase,
+                phase="merging",
+            )
         if "muxing" in lower or "muxafterdone" in lower:
             self._sticky_phase = "Muxing streams with FFmpeg..."
-            return ProgressUpdate(percent=max(99.0, self.last_percent), detail=self._sticky_phase)
+            self._sticky_phase_key = "muxing"
+            return ProgressUpdate(
+                percent=max(99.0, self.last_percent),
+                detail=self._sticky_phase,
+                phase="muxing",
+            )
         if "loading url" in lower or "parsing streams" in lower:
             return ProgressUpdate(percent=None, detail="Parsing stream playlist...")
 
@@ -149,9 +213,14 @@ class ProgressParser:
         if self._sticky_phase and pct_match:
             pct = float(pct_match.group(1))
             if pct >= 99.0:
-                return ProgressUpdate(percent=max(99.0, self.last_percent), detail=self._sticky_phase)
+                return ProgressUpdate(
+                    percent=max(99.0, self.last_percent),
+                    detail=self._sticky_phase,
+                    phase=self._sticky_phase_key,
+                )
             # A genuinely new lower-percentage stream started downloading
             self._sticky_phase = ""
+            self._sticky_phase_key = "downloading"
 
         # Find ETA after the percentage/speed, avoiding leading log timestamps
         eta_str = ""
@@ -183,7 +252,7 @@ class ProgressParser:
                 parts.append(speed_val)
             if eta_str:
                 parts.append(eta_str)
-            return ProgressUpdate(percent=pct, detail=" • ".join(parts))
+            return ProgressUpdate(percent=pct, detail=" • ".join(parts), phase="downloading")
 
         if frac_match and ("━" in line or "-----" in line):
             done, total = int(frac_match.group(1)), int(frac_match.group(2))
@@ -193,7 +262,7 @@ class ProgressParser:
                 parts = [f"{track_prefix}{done}/{total} ({pct:.1f}%)".strip()]
                 if speed_val:
                     parts.append(speed_val)
-                return ProgressUpdate(percent=pct, detail=" • ".join(parts))
+                return ProgressUpdate(percent=pct, detail=" • ".join(parts), phase="downloading")
 
         return None
 
@@ -202,9 +271,9 @@ class ProgressParser:
         if pct_match:
             pct = max(0.0, min(100.0, float(pct_match.group(1))))
             self.last_percent = pct
-            return ProgressUpdate(percent=pct, detail=f"Decrypting {pct:.1f}%")
+            return ProgressUpdate(percent=pct, detail=f"Decrypting {pct:.1f}%", phase="decrypting")
         if set(line) <= {".", "=", ">", "[", "]", " "}:
-            return ProgressUpdate(percent=None, detail="Decrypting...")
+            return ProgressUpdate(percent=None, detail="Decrypting...", phase="decrypting")
         return None
 
     def _parse_generic(self, line: str) -> ProgressUpdate | None:

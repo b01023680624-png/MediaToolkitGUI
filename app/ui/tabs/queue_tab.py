@@ -1,15 +1,23 @@
-"""Batch Queue Manager tab with live progress bars, failure hints, and real-time job log console."""
+"""Batch Queue Manager tab with color-coded searchable logs, filters, export, and critical-phase indicators."""
 
 from __future__ import annotations
 
-from PySide6.QtCore import Qt, Signal
+from pathlib import Path
+
+from PySide6.QtCore import Qt, QTimer, Signal
+from PySide6.QtGui import QColor, QFont, QSyntaxHighlighter, QTextCharFormat, QTextDocument
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
+    QCheckBox,
+    QComboBox,
+    QFileDialog,
     QFrame,
     QHBoxLayout,
     QHeaderView,
     QLabel,
+    QLineEdit,
+    QMessageBox,
     QPlainTextEdit,
     QProgressBar,
     QPushButton,
@@ -22,6 +30,7 @@ from PySide6.QtWidgets import (
 )
 
 from app.core.parser import diagnose_failure
+from app.core.progress import classify_log_line
 from app.core.queue_manager import JobStatus, MediaJob, QueueManager
 from app.ui.widgets import SectionCard, StatusPill, open_folder_in_os
 
@@ -42,21 +51,85 @@ STATUS_VARIANTS = {
 }
 
 
+class LogSyntaxHighlighter(QSyntaxHighlighter):
+    """Lightweight theme-aware syntax highlighter for CLI job output logs."""
+
+    def __init__(self, document: QTextDocument, theme: str = "dark") -> None:
+        super().__init__(document)
+        self._formats: dict[str, QTextCharFormat] = {}
+        self.set_theme(theme)
+
+    def set_theme(self, theme: str) -> None:
+        is_light = theme.lower() == "light"
+        palette = (
+            {
+                "command": ("#0369a1", True),
+                "stage": ("#047857", True),
+                "error": ("#dc2626", True),
+                "warn": ("#b45309", False),
+                "info": ("#1d4ed8", False),
+                "progress": ("#64748b", False),
+            }
+            if is_light
+            else {
+                "command": ("#7dd3fc", True),
+                "stage": ("#34d399", True),
+                "error": ("#f87171", True),
+                "warn": ("#fbbf24", False),
+                "info": ("#93c5fd", False),
+                "progress": ("#64748b", False),
+            }
+        )
+        self._formats.clear()
+        for kind, (hex_color, bold) in palette.items():
+            fmt = QTextCharFormat()
+            fmt.setForeground(QColor(hex_color))
+            if bold:
+                fmt.setFontWeight(QFont.Weight.Bold)
+            self._formats[kind] = fmt
+        self.rehighlight()
+
+    def highlightBlock(self, text: str) -> None:
+        kind = classify_log_line(text)
+        fmt = self._formats.get(kind)
+        if fmt is not None and text:
+            self.setFormat(0, len(text), fmt)
+
+
 class QueueTab(QWidget):
     """Displays and controls all queued, active, paused, failed, and completed batch jobs."""
 
     update_link_requested = Signal(str)
     mux_partial_requested = Signal(str)
+    pause_requested = Signal(str)
+    cancel_requested = Signal(str)
+    remove_requested = Signal(str)
+    cancel_all_requested = Signal()
 
-    def __init__(self, queue_manager: QueueManager, parent: QWidget | None = None) -> None:
+    def __init__(
+        self,
+        queue_manager: QueueManager,
+        theme: str = "dark",
+        parent: QWidget | None = None,
+    ) -> None:
         super().__init__(parent)
         self.queue = queue_manager
+        self._theme = theme
         self._selected_job_id: str | None = None
         self._row_by_job_id: dict[str, int] = {}
+        self._shown_lines: int = 0
+
+        self._copy_feedback_timer = QTimer(self)
+        self._copy_feedback_timer.setSingleShot(True)
+        self._copy_feedback_timer.timeout.connect(self._reset_copy_button_text)
 
         self._build_ui()
         self._connect_queue_signals()
         self.rebuild_table()
+
+    def set_theme(self, theme: str) -> None:
+        self._theme = theme
+        self._highlighter.set_theme(theme)
 
     def _build_ui(self) -> None:
         layout = QVBoxLayout(self)
@@ -66,7 +139,7 @@ class QueueTab(QWidget):
         title = QLabel("Queue & Logs")
         title.setObjectName("PageTitle")
         subtitle = QLabel(
-            "Track downloads, conversions, and decryptions in real time. Paused and failed downloads keep all saved tracks & segments automatically."
+            "Track downloads, conversions, and decryptions in real time. Full logs are saved automatically and can be filtered, searched, or exported."
         )
         subtitle.setObjectName("PageSubtitle")
         subtitle.setWordWrap(True)
@@ -85,7 +158,7 @@ class QueueTab(QWidget):
 
         self.stop_all_btn = QPushButton("Cancel All")
         self.stop_all_btn.setObjectName("DangerButton")
-        self.stop_all_btn.clicked.connect(self.queue.cancel_all)
+        self.stop_all_btn.clicked.connect(self.cancel_all_requested.emit)
 
         self.clear_btn = QPushButton("Clear Completed")
         self.clear_btn.clicked.connect(self.queue.clear_finished)
@@ -132,6 +205,7 @@ class QueueTab(QWidget):
         # Output Console Card
         console_card = SectionCard()
         con_hdr = QHBoxLayout()
+        con_hdr.setSpacing(6)
         self.console_title = QLabel("Output Console — Select a job above to view logs")
         self.console_title.setObjectName("SectionTitle")
         self.update_link_btn = QPushButton("Update Link")
@@ -145,6 +219,8 @@ class QueueTab(QWidget):
         self.open_dir_btn.clicked.connect(self._open_selected_folder)
         self.copy_cmd_btn = QPushButton("Copy Command")
         self.copy_cmd_btn.clicked.connect(self._copy_selected_command)
+        self.export_log_btn = QPushButton("Export Log")
+        self.export_log_btn.clicked.connect(self._export_selected_logs)
         self.copy_log_btn = QPushButton("Copy Logs")
         self.copy_log_btn.clicked.connect(self._copy_selected_logs)
         con_hdr.addWidget(self.console_title, 1)
@@ -152,8 +228,43 @@ class QueueTab(QWidget):
         con_hdr.addWidget(self.mux_partial_btn)
         con_hdr.addWidget(self.open_dir_btn)
         con_hdr.addWidget(self.copy_cmd_btn)
+        con_hdr.addWidget(self.export_log_btn)
         con_hdr.addWidget(self.copy_log_btn)
         console_card.body_layout().addLayout(con_hdr)
+
+        # Log Filter & Search Bar
+        filter_row = QHBoxLayout()
+        filter_row.setSpacing(8)
+
+        self.log_filter_combo = QComboBox()
+        self.log_filter_combo.addItems(
+            ["All", "Events & Errors", "Errors & Warnings", "Progress Only"]
+        )
+        self.log_filter_combo.setMinimumWidth(155)
+        self.log_filter_combo.currentIndexChanged.connect(self._load_selected_logs)
+
+        self.log_search_edit = QLineEdit()
+        self.log_search_edit.setPlaceholderText("Search logs (e.g. ERROR, mp4decrypt, 403, Segment)...")
+        self.log_search_edit.setClearButtonEnabled(True)
+        self.log_search_edit.textChanged.connect(self._load_selected_logs)
+
+        self.autoscroll_chk = QCheckBox("Auto-scroll")
+        self.autoscroll_chk.setChecked(True)
+
+        self.log_count_lbl = QLabel("0 lines")
+        self.log_count_lbl.setObjectName("MutedLabel")
+
+        self.logs_dir_btn = QPushButton("Logs Folder")
+        self.logs_dir_btn.setToolTip("Open the folder where persistent per-job .log files are stored")
+        self.logs_dir_btn.clicked.connect(self._open_logs_folder)
+
+        filter_row.addWidget(QLabel("Filter:"))
+        filter_row.addWidget(self.log_filter_combo)
+        filter_row.addWidget(self.log_search_edit, 1)
+        filter_row.addWidget(self.autoscroll_chk)
+        filter_row.addWidget(self.log_count_lbl)
+        filter_row.addWidget(self.logs_dir_btn)
+        console_card.body_layout().addLayout(filter_row)
 
         # Per-track checklist strip
         self.tracks_lbl = QLabel("")
@@ -178,10 +289,11 @@ class QueueTab(QWidget):
         self.log_console.setObjectName("LogConsole")
         self.log_console.setReadOnly(True)
         self.log_console.setPlaceholderText("Job command and real-time output will appear here...")
+        self._highlighter = LogSyntaxHighlighter(self.log_console.document(), self._theme)
         console_card.body_layout().addWidget(self.log_console)
 
         splitter.addWidget(console_card)
-        splitter.setSizes([310, 260])
+        splitter.setSizes([210, 360])
         layout.addWidget(splitter, 1)
 
     def _connect_queue_signals(self) -> None:
@@ -232,7 +344,9 @@ class QueueTab(QWidget):
             self._selected_job_id = None
             self.console_title.setText("Output Console — Select a job above to view logs")
             self.diag_banner.setVisible(False)
+            self.tracks_lbl.setVisible(False)
             self.log_console.clear()
+            self.log_count_lbl.setText("0 lines")
 
         self._sync_toolbar_state()
 
@@ -249,7 +363,13 @@ class QueueTab(QWidget):
         pill_wrap = QWidget()
         pill_l = QHBoxLayout(pill_wrap)
         pill_l.setContentsMargins(6, 6, 6, 6)
-        pill = StatusPill(job.status.value, STATUS_VARIANTS.get(job.status, "muted"))
+        if job.is_critical_phase:
+            pill_text = f"{job.critical_phase_label}..."
+            pill_variant = "warn"
+        else:
+            pill_text = job.status.value
+            pill_variant = STATUS_VARIANTS.get(job.status, "muted")
+        pill = StatusPill(pill_text, pill_variant)
         pill_l.addWidget(pill)
         self.table.setCellWidget(row, 2, pill_wrap)
 
@@ -277,10 +397,18 @@ class QueueTab(QWidget):
         if job.status in (JobStatus.QUEUED, JobStatus.RUNNING):
             pause_btn = QPushButton("Pause")
             pause_btn.setObjectName("WarningButton")
-            pause_btn.clicked.connect(lambda _=False, jid=job.job_id: self.queue.pause_job(jid))
+            if job.is_critical_phase:
+                pause_btn.setToolTip(
+                    f"Protected: {job.critical_phase_label} in progress — clicking will ask before interrupting."
+                )
+            pause_btn.clicked.connect(lambda _=False, jid=job.job_id: self.pause_requested.emit(jid))
             cancel_btn = QPushButton("Cancel")
             cancel_btn.setObjectName("DangerButton")
-            cancel_btn.clicked.connect(lambda _=False, jid=job.job_id: self.queue.cancel_job(jid))
+            if job.is_critical_phase:
+                cancel_btn.setToolTip(
+                    f"Protected: {job.critical_phase_label} in progress — clicking will ask before interrupting."
+                )
+            cancel_btn.clicked.connect(lambda _=False, jid=job.job_id: self.cancel_requested.emit(jid))
             act_l.addWidget(pause_btn)
             act_l.addWidget(cancel_btn)
         elif job.status in (JobStatus.PAUSED, JobStatus.FAILED, JobStatus.CANCELED) and job.download_plan is not None:
@@ -288,7 +416,7 @@ class QueueTab(QWidget):
             resume_btn.setObjectName("SuccessButton")
             resume_btn.clicked.connect(lambda _=False, jid=job.job_id: self.queue.resume_job(jid))
             rem_btn = QPushButton("Remove")
-            rem_btn.clicked.connect(lambda _=False, jid=job.job_id: self.queue.remove_job(jid))
+            rem_btn.clicked.connect(lambda _=False, jid=job.job_id: self.remove_requested.emit(jid))
             act_l.addWidget(resume_btn)
             act_l.addWidget(rem_btn)
         elif job.status == JobStatus.PAUSED:
@@ -297,14 +425,14 @@ class QueueTab(QWidget):
             resume_btn.clicked.connect(lambda _=False, jid=job.job_id: self.queue.resume_job(jid))
             cancel_btn = QPushButton("Cancel")
             cancel_btn.setObjectName("DangerButton")
-            cancel_btn.clicked.connect(lambda _=False, jid=job.job_id: self.queue.cancel_job(jid))
+            cancel_btn.clicked.connect(lambda _=False, jid=job.job_id: self.cancel_requested.emit(jid))
             act_l.addWidget(resume_btn)
             act_l.addWidget(cancel_btn)
         else:
             retry_btn = QPushButton("Retry")
             retry_btn.clicked.connect(lambda _=False, jid=job.job_id: self.queue.retry_job(jid))
             rem_btn = QPushButton("Remove")
-            rem_btn.clicked.connect(lambda _=False, jid=job.job_id: self.queue.remove_job(jid))
+            rem_btn.clicked.connect(lambda _=False, jid=job.job_id: self.remove_requested.emit(jid))
             act_l.addWidget(retry_btn)
             act_l.addWidget(rem_btn)
 
@@ -337,7 +465,8 @@ class QueueTab(QWidget):
         job = self.queue.get_job(self._selected_job_id)
         if not job:
             return
-        self.console_title.setText(f"Output — {job.title}  [{job.status.value}]")
+        status_label = f"{job.critical_phase_label}..." if job.is_critical_phase else job.status.value
+        self.console_title.setText(f"Output — {job.title}  [{status_label}]")
         self.open_dir_btn.setEnabled(bool(job.output_hint or job.working_dir))
 
         can_update_link = (
@@ -371,6 +500,27 @@ class QueueTab(QWidget):
         if self._selected_job_id:
             self.mux_partial_requested.emit(self._selected_job_id)
 
+    def _line_matches_filter(self, line: str) -> bool:
+        mode = self.log_filter_combo.currentText()
+        kind = classify_log_line(line)
+        if mode == "Events & Errors" and kind == "progress":
+            return False
+        if mode == "Errors & Warnings" and kind not in ("error", "warn", "stage", "command"):
+            return False
+        if mode == "Progress Only" and kind not in ("progress", "stage"):
+            return False
+
+        query = self.log_search_edit.text().strip().lower()
+        if query and query not in line.lower():
+            return False
+        return True
+
+    def _update_log_count(self, total: int, shown: int) -> None:
+        if shown == total:
+            self.log_count_lbl.setText(f"{total} lines")
+        else:
+            self.log_count_lbl.setText(f"{shown} / {total} lines")
+
     def _load_selected_logs(self) -> None:
         if not self._selected_job_id:
             return
@@ -378,16 +528,26 @@ class QueueTab(QWidget):
         if not job:
             return
         self._refresh_console_header()
-        self.log_console.setPlainText("\n".join(job.logs))
-        sb = self.log_console.verticalScrollBar()
-        sb.setValue(sb.maximum())
+        filtered = [line for line in job.logs if self._line_matches_filter(line)]
+        self._shown_lines = len(filtered)
+        self._update_log_count(len(job.logs), self._shown_lines)
+        self.log_console.setPlainText("\n".join(filtered))
+        if self.autoscroll_chk.isChecked():
+            sb = self.log_console.verticalScrollBar()
+            sb.setValue(sb.maximum())
 
     def _on_log_appended(self, job_id: str, line: str) -> None:
         if job_id != self._selected_job_id:
             return
-        self.log_console.appendPlainText(line)
-        sb = self.log_console.verticalScrollBar()
-        sb.setValue(sb.maximum())
+        job = self.queue.get_job(job_id)
+        total = len(job.logs) if job else self._shown_lines + 1
+        if self._line_matches_filter(line):
+            self.log_console.appendPlainText(line)
+            self._shown_lines += 1
+            if self.autoscroll_chk.isChecked():
+                sb = self.log_console.verticalScrollBar()
+                sb.setValue(sb.maximum())
+        self._update_log_count(total, self._shown_lines)
 
     def _open_selected_folder(self) -> None:
         if not self._selected_job_id:
@@ -395,6 +555,12 @@ class QueueTab(QWidget):
         job = self.queue.get_job(self._selected_job_id)
         if job:
             open_folder_in_os(job.output_hint or job.working_dir)
+
+    def _open_logs_folder(self) -> None:
+        ldir = self.queue.logs_dir
+        if ldir is not None:
+            ldir.mkdir(parents=True, exist_ok=True)
+            open_folder_in_os(str(ldir))
 
     def _copy_selected_command(self) -> None:
         if not self._selected_job_id:
@@ -404,6 +570,43 @@ class QueueTab(QWidget):
             QApplication.clipboard().setText(job.command_preview)
 
     def _copy_selected_logs(self) -> None:
+        if not self._selected_job_id:
+            return
         text = self.log_console.toPlainText()
+        if not text:
+            text = self.queue.export_job_report(self._selected_job_id)
         if text:
             QApplication.clipboard().setText(text)
+            self.copy_log_btn.setText("Copied ✓")
+            self._copy_feedback_timer.start(1500)
+
+    def _reset_copy_button_text(self) -> None:
+        self.copy_log_btn.setText("Copy Logs")
+
+    def _export_selected_logs(self) -> None:
+        if not self._selected_job_id:
+            return
+        job = self.queue.get_job(self._selected_job_id)
+        if not job:
+            return
+        report = self.queue.export_job_report(self._selected_job_id)
+        safe_title = "".join(c if c.isalnum() or c in "-_" else "_" for c in job.title)[:40]
+        default_dir = str(self.queue.logs_dir or Path.home())
+        default_path = str(Path(default_dir) / f"{safe_title}_{job.job_id}.log.txt")
+        chosen, _ = QFileDialog.getSaveFileName(
+            self,
+            "Export Job Diagnostic Log",
+            default_path,
+            "Log / Text Files (*.txt *.log);;All Files (*)",
+        )
+        if not chosen:
+            return
+        try:
+            Path(chosen).write_text(report, encoding="utf-8")
+            QMessageBox.information(
+                self,
+                "Log Exported",
+                f"Saved full diagnostic log to:\n{chosen}",
+            )
+        except OSError as exc:
+            QMessageBox.warning(self, "Export Failed", f"Could not write log file:\n{exc}")

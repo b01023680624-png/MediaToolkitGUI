@@ -136,7 +136,7 @@ class MainWindow(QMainWindow):
         self.downloader_tab = DownloaderTab(cfg, self)
         self.ffmpeg_tab = FfmpegTab(cfg, self)
         self.decrypt_tab = DecryptTab(cfg, self)
-        self.queue_tab = QueueTab(self.queue_manager, self)
+        self.queue_tab = QueueTab(self.queue_manager, theme=cfg.theme, parent=self)
         self.settings_tab = SettingsTab(self.config_manager, self)
 
         self.stack.addWidget(self.downloader_tab)
@@ -194,14 +194,18 @@ class MainWindow(QMainWindow):
     def _connect_signals(self) -> None:
         self.nav_group.idClicked.connect(self._switch_page)
         self.downloader_tab.job_submitted.connect(self._on_job_submitted)
-        self.downloader_tab.pause_requested.connect(self.queue_manager.pause_job)
+        self.downloader_tab.pause_requested.connect(self._request_pause_job)
         self.downloader_tab.resume_requested.connect(self.queue_manager.resume_job)
         self.downloader_tab.update_link_requested.connect(self._prompt_update_link_and_resume)
         self.downloader_tab.mux_partial_requested.connect(self._mux_partial_job)
-        self.downloader_tab.cancel_requested.connect(self.queue_manager.cancel_job)
+        self.downloader_tab.cancel_requested.connect(self._request_cancel_job)
         self.downloader_tab.view_logs_requested.connect(self._open_job_logs)
         self.queue_tab.update_link_requested.connect(self._prompt_update_link_and_resume)
         self.queue_tab.mux_partial_requested.connect(self._mux_partial_job)
+        self.queue_tab.pause_requested.connect(self._request_pause_job)
+        self.queue_tab.cancel_requested.connect(self._request_cancel_job)
+        self.queue_tab.remove_requested.connect(self._request_remove_job)
+        self.queue_tab.cancel_all_requested.connect(self._request_cancel_all)
         self.ffmpeg_tab.job_submitted.connect(self._on_job_submitted)
         self.decrypt_tab.job_submitted.connect(self._on_job_submitted)
         self.settings_tab.settings_saved.connect(self._on_settings_saved)
@@ -292,6 +296,7 @@ class MainWindow(QMainWindow):
         app = QApplication.instance()
         if app is not None:
             app.setStyleSheet(get_stylesheet(theme))  # type: ignore[attr-defined]
+        self.queue_tab.set_theme(theme)
         self.theme_btn.setText("Dark Mode" if theme == "light" else "Light Mode")
 
     def _toggle_theme(self) -> None:
@@ -300,7 +305,118 @@ class MainWindow(QMainWindow):
         self.config_manager.save()
         self._apply_theme(new_theme)
 
+    # ── Critical-Phase Protection (Decrypting / Merging / Muxing) ─────────────────
+
+    def _confirm_interrupt_critical_job(self, job: MediaJob, action_label: str) -> bool:
+        """Ask before interrupting a job that is actively decrypting, merging, or muxing."""
+        if not job.is_critical_phase:
+            return True
+        phase = job.critical_phase_label or "Finalizing"
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Icon.Warning)
+        box.setWindowTitle(f"{phase} In Progress — Protected")
+        box.setText(f'"{job.title}" is currently {phase.lower()}!')
+        box.setInformativeText(
+            f"All segments are already downloaded. Waiting a moment lets {phase.lower()} finish cleanly.\n\n"
+            f"If you {action_label.lower()} now, your downloaded segments are still kept so you can resume, "
+            f"but the {phase.lower()} step will have to restart."
+        )
+        keep_btn = box.addButton("Keep Running (Recommended)", QMessageBox.ButtonRole.RejectRole)
+        proceed_btn = box.addButton(f"{action_label} Anyway", QMessageBox.ButtonRole.DestructiveRole)
+        box.setDefaultButton(keep_btn)
+        box.setEscapeButton(keep_btn)
+        box.exec()
+        return box.clickedButton() == proceed_btn
+
+    def _request_pause_job(self, job_id: str) -> None:
+        job = self.queue_manager.get_job(job_id)
+        if not job:
+            return
+        if not self._confirm_interrupt_critical_job(job, "Pause"):
+            return
+        self.queue_manager.pause_job(job_id)
+
+    def _request_cancel_job(self, job_id: str) -> None:
+        job = self.queue_manager.get_job(job_id)
+        if not job:
+            return
+        if not self._confirm_interrupt_critical_job(job, "Cancel"):
+            return
+        self.queue_manager.cancel_job(job_id)
+
+    def _request_remove_job(self, job_id: str) -> None:
+        job = self.queue_manager.get_job(job_id)
+        if not job:
+            return
+        if job.status == JobStatus.RUNNING or job.is_critical_phase:
+            phase = job.critical_phase_label or "running"
+            QMessageBox.warning(
+                self,
+                "Cannot Remove Active Job",
+                f'"{job.title}" is currently {phase.lower()} and cannot be removed.\n\n'
+                "Wait for it to finish (or pause it first) before removing it from the queue.",
+            )
+            return
+
+        if (
+            job.download_plan is not None
+            and job.status in (JobStatus.PAUSED, JobStatus.FAILED, JobStatus.CANCELED)
+        ):
+            box = QMessageBox(self)
+            box.setIcon(QMessageBox.Icon.Question)
+            box.setWindowTitle("Remove Unfinished Download?")
+            box.setText(f'Remove "{job.title}" from the queue?')
+            box.setInformativeText(
+                "This download still has saved tracks/segments on disk so it can be resumed later.\n"
+                "Choose whether to keep or delete its temporary files."
+            )
+            keep_in_queue = box.addButton("Keep in Queue", QMessageBox.ButtonRole.RejectRole)
+            remove_keep = box.addButton("Remove (Keep Saved Files)", QMessageBox.ButtonRole.AcceptRole)
+            remove_del = box.addButton("Remove && Delete Temp Files", QMessageBox.ButtonRole.DestructiveRole)
+            box.setDefaultButton(keep_in_queue)
+            box.setEscapeButton(keep_in_queue)
+            box.exec()
+            clicked = box.clickedButton()
+            if clicked == remove_keep:
+                self.queue_manager.remove_job(job_id, delete_workspace=False)
+            elif clicked == remove_del:
+                self.queue_manager.remove_job(job_id, delete_workspace=True)
+            return
+
+        self.queue_manager.remove_job(job_id)
+
+    def _request_cancel_all(self) -> None:
+        critical = self.queue_manager.critical_active_jobs()
+        if critical:
+            listing = "\n".join(f"• {j.title} ({j.critical_phase_label})" for j in critical)
+            box = QMessageBox(self)
+            box.setIcon(QMessageBox.Icon.Warning)
+            box.setWindowTitle("Decryption / Merging In Progress")
+            box.setText("One or more jobs are actively finalizing:")
+            box.setInformativeText(
+                f"{listing}\n\n"
+                "Waiting a moment lets these steps finish cleanly without having to re-run decryption/merging."
+            )
+            keep_btn = box.addButton("Keep Running (Recommended)", QMessageBox.ButtonRole.RejectRole)
+            cancel_btn = box.addButton("Cancel All Anyway", QMessageBox.ButtonRole.DestructiveRole)
+            box.setDefaultButton(keep_btn)
+            box.setEscapeButton(keep_btn)
+            box.exec()
+            if box.clickedButton() != cancel_btn:
+                return
+        self.queue_manager.cancel_all()
+
     def _open_update_dialog(self) -> None:
+        critical = self.queue_manager.critical_active_jobs()
+        if critical:
+            listing = "\n".join(f"• {j.title} ({j.critical_phase_label})" for j in critical)
+            QMessageBox.warning(
+                self,
+                "Wait Until Decryption Finishes",
+                f"Cannot update/restart while jobs are actively decrypting, merging, or muxing:\n\n{listing}\n\n"
+                "Please wait for this step to finish first.",
+            )
+            return
         dlg = UpdateDialog(self.config_manager, self)
         dlg.tools_updated.connect(lambda: self.refresh_tools(probe_versions=True))
         dlg.exec()
@@ -332,15 +448,18 @@ class MainWindow(QMainWindow):
             self.act_progress.setRange(0, 100)
             self.act_progress.setValue(max(0, min(100, int(round(job.progress)))))
 
-        variant = {
-            JobStatus.QUEUED: "muted",
-            JobStatus.RUNNING: "info",
-            JobStatus.PAUSED: "warn",
-            JobStatus.COMPLETED: "ok",
-            JobStatus.FAILED: "error",
-            JobStatus.CANCELED: "warn",
-        }.get(job.status, "muted")
-        self.act_pill.set_status(job.status.value, variant)
+        if job.is_critical_phase:
+            self.act_pill.set_status(f"{job.critical_phase_label}...", "warn")
+        else:
+            variant = {
+                JobStatus.QUEUED: "muted",
+                JobStatus.RUNNING: "info",
+                JobStatus.PAUSED: "warn",
+                JobStatus.COMPLETED: "ok",
+                JobStatus.FAILED: "error",
+                JobStatus.CANCELED: "warn",
+            }.get(job.status, "muted")
+            self.act_pill.set_status(job.status.value, variant)
 
         detail_text = job.detail
         if job.status == JobStatus.FAILED:
@@ -362,7 +481,7 @@ class MainWindow(QMainWindow):
 
     def _pause_tracked_job(self) -> None:
         if self._tracked_job_id:
-            self.queue_manager.pause_job(self._tracked_job_id)
+            self._request_pause_job(self._tracked_job_id)
 
     def _resume_tracked_job(self) -> None:
         if self._tracked_job_id:
@@ -382,7 +501,7 @@ class MainWindow(QMainWindow):
 
     def _cancel_tracked_job(self) -> None:
         if self._tracked_job_id:
-            self.queue_manager.cancel_job(self._tracked_job_id)
+            self._request_cancel_job(self._tracked_job_id)
 
     def _on_settings_saved(self) -> None:
         cfg = self.config_manager.config
@@ -416,15 +535,45 @@ class MainWindow(QMainWindow):
         btn.setText(f"Queue ({total})" if total > 0 else "Queue")
 
     def closeEvent(self, event: QCloseEvent) -> None:
-        if self.queue_manager.active_count() > 0:
-            reply = QMessageBox.question(
-                self,
-                "Jobs Still Running",
-                "One or more jobs are still running. Cancel them and exit?",
-                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+        critical = self.queue_manager.critical_active_jobs()
+        if critical:
+            listing = "\n".join(f"• {j.title} ({j.critical_phase_label})" for j in critical)
+            box = QMessageBox(self)
+            box.setIcon(QMessageBox.Icon.Warning)
+            box.setWindowTitle("Decryption / Merging In Progress — Protected")
+            box.setText("Cannot safely exit while decryption, merging, or muxing is in progress:")
+            box.setInformativeText(
+                f"{listing}\n\n"
+                "Waiting a moment lets this finish cleanly. Even though saved segments are preserved for Resume, "
+                "exiting now will force decryption/merging to restart from the beginning."
             )
-            if reply != QMessageBox.StandardButton.Yes:
+            keep_btn = box.addButton("Keep Running (Recommended)", QMessageBox.ButtonRole.RejectRole)
+            exit_btn = box.addButton("Pause, Save && Exit Anyway", QMessageBox.ButtonRole.DestructiveRole)
+            box.setDefaultButton(keep_btn)
+            box.setEscapeButton(keep_btn)
+            box.exec()
+            if box.clickedButton() != exit_btn:
                 event.ignore()
                 return
-            self.queue_manager.cancel_all()
+            self.queue_manager.pause_all_for_exit()
+            event.accept()
+            return
+
+        if self.queue_manager.active_count() > 0:
+            box = QMessageBox(self)
+            box.setIcon(QMessageBox.Icon.Question)
+            box.setWindowTitle("Jobs Still Running")
+            box.setText("One or more jobs are still running.")
+            box.setInformativeText(
+                "Pause and save progress so you can resume them next time you open MediaToolkit GUI?"
+            )
+            keep_btn = box.addButton("Keep Running", QMessageBox.ButtonRole.RejectRole)
+            exit_btn = box.addButton("Pause, Save && Exit", QMessageBox.ButtonRole.AcceptRole)
+            box.setDefaultButton(keep_btn)
+            box.setEscapeButton(keep_btn)
+            box.exec()
+            if box.clickedButton() != exit_btn:
+                event.ignore()
+                return
+            self.queue_manager.pause_all_for_exit()
         event.accept()

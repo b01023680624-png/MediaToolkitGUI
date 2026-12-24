@@ -812,15 +812,18 @@ class DownloaderTab(QWidget):
         self.progress_card.setVisible(True)
         self.prog_title.setText(job.title)
 
-        variant = {
-            JobStatus.QUEUED: "muted",
-            JobStatus.RUNNING: "info",
-            JobStatus.PAUSED: "warn",
-            JobStatus.COMPLETED: "ok",
-            JobStatus.FAILED: "error",
-            JobStatus.CANCELED: "warn",
-        }.get(job.status, "muted")
-        self.prog_pill.set_status(job.status.value, variant)
+        if job.is_critical_phase:
+            self.prog_pill.set_status(f"{job.critical_phase_label}...", "warn")
+        else:
+            variant = {
+                JobStatus.QUEUED: "muted",
+                JobStatus.RUNNING: "info",
+                JobStatus.PAUSED: "warn",
+                JobStatus.COMPLETED: "ok",
+                JobStatus.FAILED: "error",
+                JobStatus.CANCELED: "warn",
+            }.get(job.status, "muted")
+            self.prog_pill.set_status(job.status.value, variant)
 
         if job.status == JobStatus.RUNNING and job.progress < 0:
             self.prog_bar.setRange(0, 0)
@@ -851,6 +854,13 @@ class DownloaderTab(QWidget):
         self.prog_cancel_btn.setVisible(
             job.status in (JobStatus.RUNNING, JobStatus.QUEUED, JobStatus.PAUSED)
         )
+        if job.is_critical_phase:
+            tip = f"Protected: {job.critical_phase_label} in progress — clicking will ask before interrupting."
+            self.prog_pause_btn.setToolTip(tip)
+            self.prog_cancel_btn.setToolTip(tip)
+        else:
+            self.prog_pause_btn.setToolTip("Pause download (keeps all downloaded segments)")
+            self.prog_cancel_btn.setToolTip("Cancel download")
         self.prog_open_btn.setVisible(bool(self._live_output_hint))
 
     def _on_pause_clicked(self) -> None:

@@ -1,28 +1,19 @@
-name: Build Desktop Releases
+name: Build & Publish Windows EXE Release
 
 on:
   workflow_dispatch:
   push:
+    branches:
+      - main
     tags:
       - "v*"
 
-jobs:
-  build:
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: windows-latest
-            artifact_name: MediaToolkitGUI-Windows-x64
-            exe_name: MediaToolkitGUI.exe
-          - os: ubuntu-latest
-            artifact_name: MediaToolkitGUI-Linux-x64
-            exe_name: MediaToolkitGUI
-          - os: macos-latest
-            artifact_name: MediaToolkitGUI-macOS
-            exe_name: MediaToolkitGUI
+permissions:
+  contents: write
 
-    runs-on: ${{ matrix.os }}
+jobs:
+  build-windows-exe:
+    runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
 
@@ -35,21 +26,24 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements-dev.txt
 
-      - name: Download CLI tools for target OS
-        run: python setup_tools.py
+      - name: Run unit tests
+        env:
+          QT_QPA_PLATFORM: offscreen
+          PYTHONPATH: .
+        run: pytest -q
 
-      - name: Build standalone executable
+      - name: Build standalone MediaToolkitGUI.exe
         run: python build_exe.py
 
-      - name: Assemble portable bundle
-        shell: bash
+      - name: Publish GitHub Release with MediaToolkitGUI.exe
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: pwsh
         run: |
-          mkdir -p release_bundle/tools
-          cp "dist/${{ matrix.exe_name }}" release_bundle/
-          cp -r tools/* release_bundle/tools/
-
-      - name: Upload portable zip artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: ${{ matrix.artifact_name }}
-          path: release_bundle/
+          $ver = python -c "from app.version import APP_VERSION; print(APP_VERSION)"
+          $tag = "v$ver-build.${{ github.run_number }}"
+          $msg = git log -1 --pretty=%s
+          gh release create $tag "dist/MediaToolkitGUI.exe" `
+            --title "MediaToolkit GUI $tag" `
+            --notes "Automated Windows EXE build from commit ${{ github.sha }}`n`nLatest change: $msg" `
+            --latest

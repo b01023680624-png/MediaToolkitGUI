@@ -357,12 +357,19 @@ def apply_update(
                 log_cb(f"Replaced executable: {current_exe}")
             return {"mode": "frozen_unix", "script": ""}
 
-        # Windows cannot overwrite a running .exe; stage a tiny self-deleting swapper script
+        # Windows cannot overwrite a running .exe; stage a tiny self-deleting swapper script with retries
         bat_path = Path(tempfile.gettempdir()) / "mediatoolkit_apply_update.bat"
         bat_path.write_text(
             "@echo off\n"
-            "timeout /t 2 /nobreak >nul\n"
-            f'move /Y "{staged}" "{current_exe}" >nul\n'
+            "setlocal\n"
+            "set RETRIES=0\n"
+            ":retry\n"
+            "timeout /t 1 /nobreak >nul\n"
+            f'move /Y "{staged}" "{current_exe}" >nul 2>&1\n'
+            "if errorlevel 1 (\n"
+            "  set /a RETRIES+=1\n"
+            "  if %RETRIES% LSS 15 goto retry\n"
+            ")\n"
             f'start "" "{current_exe}"\n'
             'del "%~f0"\n',
             encoding="utf-8",

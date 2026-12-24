@@ -100,7 +100,9 @@ class QueueTab(QWidget):
     """Displays and controls all queued, active, paused, failed, and completed batch jobs."""
 
     update_link_requested = Signal(str)
+    edit_tracks_requested = Signal(str)
     mux_partial_requested = Signal(str)
+    send_log_requested = Signal(str)
     pause_requested = Signal(str)
     cancel_requested = Signal(str)
     remove_requested = Signal(str)
@@ -208,6 +210,10 @@ class QueueTab(QWidget):
         con_hdr.setSpacing(6)
         self.console_title = QLabel("Output Console — Select a job above to view logs")
         self.console_title.setObjectName("SectionTitle")
+        self.edit_tracks_btn = QPushButton("Edit Tracks")
+        self.edit_tracks_btn.setToolTip("Change selected Video, Audio, or Subtitle tracks for this download")
+        self.edit_tracks_btn.clicked.connect(self._on_edit_tracks)
+        self.edit_tracks_btn.setVisible(False)
         self.update_link_btn = QPushButton("Update Link")
         self.update_link_btn.clicked.connect(self._on_update_link)
         self.update_link_btn.setVisible(False)
@@ -219,15 +225,21 @@ class QueueTab(QWidget):
         self.open_dir_btn.clicked.connect(self._open_selected_folder)
         self.copy_cmd_btn = QPushButton("Copy Command")
         self.copy_cmd_btn.clicked.connect(self._copy_selected_command)
+        self.send_log_btn = QPushButton("Send Log")
+        self.send_log_btn.setObjectName("PrimaryButton")
+        self.send_log_btn.setToolTip("Upload a redacted share link, copy compact chat summary, or open a GitHub issue")
+        self.send_log_btn.clicked.connect(self._on_send_log)
         self.export_log_btn = QPushButton("Export Log")
         self.export_log_btn.clicked.connect(self._export_selected_logs)
         self.copy_log_btn = QPushButton("Copy Logs")
         self.copy_log_btn.clicked.connect(self._copy_selected_logs)
         con_hdr.addWidget(self.console_title, 1)
+        con_hdr.addWidget(self.edit_tracks_btn)
         con_hdr.addWidget(self.update_link_btn)
         con_hdr.addWidget(self.mux_partial_btn)
         con_hdr.addWidget(self.open_dir_btn)
         con_hdr.addWidget(self.copy_cmd_btn)
+        con_hdr.addWidget(self.send_log_btn)
         con_hdr.addWidget(self.export_log_btn)
         con_hdr.addWidget(self.copy_log_btn)
         console_card.body_layout().addLayout(con_hdr)
@@ -473,6 +485,11 @@ class QueueTab(QWidget):
             job.download_plan is not None
             and job.status in (JobStatus.PAUSED, JobStatus.FAILED, JobStatus.CANCELED)
         )
+        can_edit_tracks = (
+            job.download_plan is not None
+            and job.status != JobStatus.COMPLETED
+        )
+        self.edit_tracks_btn.setVisible(can_edit_tracks)
         self.update_link_btn.setVisible(can_update_link)
         self.mux_partial_btn.setVisible(job.can_mux_partial)
 
@@ -492,6 +509,10 @@ class QueueTab(QWidget):
         else:
             self.diag_banner.setVisible(False)
 
+    def _on_edit_tracks(self) -> None:
+        if self._selected_job_id:
+            self.edit_tracks_requested.emit(self._selected_job_id)
+
     def _on_update_link(self) -> None:
         if self._selected_job_id:
             self.update_link_requested.emit(self._selected_job_id)
@@ -499,6 +520,10 @@ class QueueTab(QWidget):
     def _on_mux_partial(self) -> None:
         if self._selected_job_id:
             self.mux_partial_requested.emit(self._selected_job_id)
+
+    def _on_send_log(self) -> None:
+        if self._selected_job_id:
+            self.send_log_requested.emit(self._selected_job_id)
 
     def _line_matches_filter(self, line: str) -> bool:
         mode = self.log_filter_combo.currentText()

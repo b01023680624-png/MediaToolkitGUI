@@ -86,10 +86,12 @@ class DownloaderTab(QWidget):
     job_submitted = Signal(object, bool)  # (MediaJob, open_queue_tab)
     pause_requested = Signal(str)  # job_id
     resume_requested = Signal(str)  # job_id
+    edit_tracks_requested = Signal(str)  # job_id
     update_link_requested = Signal(str)  # job_id
     mux_partial_requested = Signal(str)  # job_id
     cancel_requested = Signal(str)  # job_id
     view_logs_requested = Signal(str)  # job_id
+    send_log_requested = Signal(str)  # job_id
 
     def __init__(self, config: AppConfig, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -197,6 +199,11 @@ class DownloaderTab(QWidget):
         self.prog_resume_btn.clicked.connect(self._on_resume_clicked)
         self.prog_resume_btn.setVisible(False)
 
+        self.prog_edit_tracks_btn = QPushButton("Edit Tracks")
+        self.prog_edit_tracks_btn.setToolTip("Add, remove, or change selected Video/Audio/Subtitle tracks")
+        self.prog_edit_tracks_btn.clicked.connect(self._on_edit_tracks_clicked)
+        self.prog_edit_tracks_btn.setVisible(False)
+
         self.prog_update_link_btn = QPushButton("Update Link")
         self.prog_update_link_btn.clicked.connect(self._on_update_link_clicked)
         self.prog_update_link_btn.setVisible(False)
@@ -213,16 +220,21 @@ class DownloaderTab(QWidget):
         self.prog_open_btn.clicked.connect(lambda: open_folder_in_os(self._live_output_hint))
         self.prog_logs_btn = QPushButton("Logs")
         self.prog_logs_btn.clicked.connect(self._on_view_logs_clicked)
+        self.prog_send_log_btn = QPushButton("Send Log")
+        self.prog_send_log_btn.setToolTip("Share diagnostic log via link, chat summary, or GitHub issue")
+        self.prog_send_log_btn.clicked.connect(self._on_send_log_clicked)
 
         prog_top.addWidget(self.prog_pill)
         prog_top.addWidget(self.prog_title, 1)
         prog_top.addWidget(self.prog_pause_btn)
         prog_top.addWidget(self.prog_resume_btn)
+        prog_top.addWidget(self.prog_edit_tracks_btn)
         prog_top.addWidget(self.prog_update_link_btn)
         prog_top.addWidget(self.prog_mux_partial_btn)
         prog_top.addWidget(self.prog_cancel_btn)
         prog_top.addWidget(self.prog_open_btn)
         prog_top.addWidget(self.prog_logs_btn)
+        prog_top.addWidget(self.prog_send_log_btn)
         self.progress_card.body_layout().addLayout(prog_top)
 
         self.prog_bar = QProgressBar()
@@ -849,6 +861,9 @@ class DownloaderTab(QWidget):
         can_resume = job.status in (JobStatus.PAUSED, JobStatus.FAILED, JobStatus.CANCELED)
         self.prog_pause_btn.setVisible(job.status in (JobStatus.RUNNING, JobStatus.QUEUED))
         self.prog_resume_btn.setVisible(can_resume)
+        self.prog_edit_tracks_btn.setVisible(
+            job.download_plan is not None and job.status != JobStatus.COMPLETED
+        )
         self.prog_update_link_btn.setVisible(can_resume and job.download_plan is not None)
         self.prog_mux_partial_btn.setVisible(job.can_mux_partial)
         self.prog_cancel_btn.setVisible(
@@ -871,6 +886,10 @@ class DownloaderTab(QWidget):
         if self._live_job_id:
             self.resume_requested.emit(self._live_job_id)
 
+    def _on_edit_tracks_clicked(self) -> None:
+        if self._live_job_id:
+            self.edit_tracks_requested.emit(self._live_job_id)
+
     def _on_update_link_clicked(self) -> None:
         if self._live_job_id:
             self.update_link_requested.emit(self._live_job_id)
@@ -886,6 +905,10 @@ class DownloaderTab(QWidget):
     def _on_view_logs_clicked(self) -> None:
         if self._live_job_id:
             self.view_logs_requested.emit(self._live_job_id)
+
+    def _on_send_log_clicked(self) -> None:
+        if self._live_job_id:
+            self.send_log_requested.emit(self._live_job_id)
 
     # ── Command Building & Submit ─────────────────────────────────────────────────
 

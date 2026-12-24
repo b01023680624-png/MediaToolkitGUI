@@ -73,6 +73,8 @@ class StreamTrack:
             if self.name and self.language and self.language.lower() not in self.name.lower():
                 primary = f"{self.name} ({self.language})"
             parts.append(primary)
+            if self.group_id and self.group_id.lower() not in primary.lower():
+                parts.append(self.group_id)
             if self.channels:
                 parts.append(f"{self.channels}ch")
             if self.bandwidth_kbps > 0:

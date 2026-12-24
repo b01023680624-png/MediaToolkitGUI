@@ -26,6 +26,8 @@ from app.core.config import ConfigManager
 from app.core.parser import diagnose_failure
 from app.core.queue_manager import JobStatus, MediaJob, QueueManager
 from app.core.tools import ToolInfo, detect_all_tools
+from app.ui.edit_tracks_dialog import EditTracksDialog
+from app.ui.send_log_dialog import SendLogDialog
 from app.ui.tabs.decrypt_tab import DecryptTab
 from app.ui.tabs.downloader_tab import DownloaderTab
 from app.ui.tabs.ffmpeg_tab import FfmpegTab
@@ -196,12 +198,16 @@ class MainWindow(QMainWindow):
         self.downloader_tab.job_submitted.connect(self._on_job_submitted)
         self.downloader_tab.pause_requested.connect(self._request_pause_job)
         self.downloader_tab.resume_requested.connect(self.queue_manager.resume_job)
+        self.downloader_tab.edit_tracks_requested.connect(self._open_edit_tracks_dialog)
         self.downloader_tab.update_link_requested.connect(self._prompt_update_link_and_resume)
         self.downloader_tab.mux_partial_requested.connect(self._mux_partial_job)
         self.downloader_tab.cancel_requested.connect(self._request_cancel_job)
         self.downloader_tab.view_logs_requested.connect(self._open_job_logs)
+        self.downloader_tab.send_log_requested.connect(self._open_send_log_dialog)
+        self.queue_tab.edit_tracks_requested.connect(self._open_edit_tracks_dialog)
         self.queue_tab.update_link_requested.connect(self._prompt_update_link_and_resume)
         self.queue_tab.mux_partial_requested.connect(self._mux_partial_job)
+        self.queue_tab.send_log_requested.connect(self._open_send_log_dialog)
         self.queue_tab.pause_requested.connect(self._request_pause_job)
         self.queue_tab.cancel_requested.connect(self._request_cancel_job)
         self.queue_tab.remove_requested.connect(self._request_remove_job)
@@ -221,6 +227,76 @@ class MainWindow(QMainWindow):
                 self._tracked_job_id = job.job_id
                 self._update_activity_bar(job.job_id)
                 break
+
+    def _open_edit_tracks_dialog(self, job_id: str) -> None:
+        job = self.queue_manager.get_job(job_id)
+        if not job or job.download_plan is None:
+            return
+        if job.status == JobStatus.COMPLETED:
+            return
+
+        if job.status == JobStatus.RUNNING:
+            if job.is_critical_phase:
+                if not self._confirm_interrupt_critical_job(job, "Pause && Edit"):
+                    return
+            else:
+                reply = QMessageBox.question(
+                    self,
+                    "Pause to Edit Tracks?",
+                    f'"{job.title}" is currently downloading.\n\n'
+                    "Pause it now so you can edit its selected tracks? "
+                    "All already-downloaded segments and tracks will be kept.",
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                )
+                if reply != QMessageBox.StandardButton.Yes:
+                    return
+            self.queue_manager.pause_job(job_id)
+            QApplication.processEvents()
+            if job.status == JobStatus.RUNNING:
+                QMessageBox.information(
+                    self,
+                    "Pausing Download",
+                    "The download is pausing now. Click 'Edit Tracks' again once it shows Paused.",
+                )
+                return
+
+        dlg = EditTracksDialog(job, self)
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+
+        try:
+            if dlg.result_mode == "probed" and dlg.probed_result is not None:
+                self.queue_manager.update_job_tracks(
+                    job_id,
+                    probed=dlg.probed_result,
+                    selected_video=dlg.selected_video,
+                    selected_audios=dlg.selected_audios,
+                    selected_subtitles=dlg.selected_subtitles,
+                    mux_format=dlg.chosen_mux_format,
+                    save_name=dlg.chosen_save_name,
+                    auto_resume=dlg.resume_after_save,
+                )
+            else:
+                self.queue_manager.update_job_tracks(
+                    job_id,
+                    kept_track_ids=dlg.kept_track_ids,
+                    mux_format=dlg.chosen_mux_format,
+                    save_name=dlg.chosen_save_name,
+                    auto_resume=dlg.resume_after_save,
+                )
+        except Exception as exc:
+            QMessageBox.warning(self, "Could Not Update Tracks", str(exc))
+
+    def _open_send_log_dialog(self, job_id: str) -> None:
+        job = self.queue_manager.get_job(job_id)
+        if not job:
+            return
+        dlg = SendLogDialog(
+            job,
+            github_repo=self.config_manager.config.update_repo,
+            parent=self,
+        )
+        dlg.exec()
 
     def _prompt_update_link_and_resume(self, job_id: str) -> None:
         job = self.queue_manager.get_job(job_id)

@@ -45,6 +45,125 @@ class TrackTask:
         return p.is_file() and p.stat().st_size > 0
 
 
+def _serialize_probed_streams(probed: StreamProbeResult | None) -> dict[str, list[dict[str, Any]]] | None:
+    if probed is None:
+        return None
+    return {
+        "videos": [asdict(v) for v in probed.videos],
+        "audios": [asdict(a) for a in probed.audios],
+        "subtitles": [asdict(s) for s in probed.subtitles],
+    }
+
+
+def _deserialize_probed_streams(
+    raw: dict[str, Any] | None,
+) -> StreamProbeResult | None:
+    if not isinstance(raw, dict):
+        return None
+
+    def _load(items: Any, default_kind: str) -> list[StreamTrack]:
+        out: list[StreamTrack] = []
+        if not isinstance(items, list):
+            return out
+        for it in items:
+            if not isinstance(it, dict):
+                continue
+            out.append(
+                StreamTrack(
+                    kind=str(it.get("kind", default_kind)),
+                    index=int(it.get("index", 0)),
+                    group_id=str(it.get("group_id", "")),
+                    resolution=str(it.get("resolution", "")),
+                    bandwidth_bps=int(it.get("bandwidth_bps", 0)),
+                    codecs=str(it.get("codecs", "")),
+                    frame_rate=str(it.get("frame_rate", "")),
+                    language=str(it.get("language", "")),
+                    name=str(it.get("name", "")),
+                    channels=str(it.get("channels", "")),
+                    video_range=str(it.get("video_range", "")),
+                    role=str(it.get("role", "")),
+                    extension=str(it.get("extension", "")),
+                )
+            )
+        return out
+
+    res = StreamProbeResult(
+        videos=_load(raw.get("videos"), "video"),
+        audios=_load(raw.get("audios"), "audio"),
+        subtitles=_load(raw.get("subtitles"), "subtitle"),
+    )
+    if not (res.videos or res.audios or res.subtitles):
+        return None
+    return res
+
+
+def _short_track_label(track: StreamTrack, all_same_kind: list[StreamTrack], idx: int) -> str:
+    """Create a readable, disambiguated label (e.g. 'Original / audio-high' when names collide)."""
+    base = track.name or track.language or track.group_id or f"#{idx + 1}"
+    same_base = sum(
+        1 for t in all_same_kind if (t.name or t.language or t.group_id) == base
+    )
+    if same_base > 1 and track.group_id and track.group_id != base:
+        return f"{base} / {track.group_id}"
+    return base
+
+
+def _build_track_tasks_from_selection(
+    probed: StreamProbeResult,
+    selected_video: StreamTrack | None,
+    selected_audios: list[StreamTrack],
+    selected_subtitles: list[StreamTrack],
+) -> list[TrackTask]:
+    tasks: list[TrackTask] = []
+    if selected_video is not None and probed.videos:
+        sv, _ = build_video_selector(selected_video, probed.videos)
+        res_tag = selected_video.resolution or "Video"
+        tasks.append(
+            TrackTask(
+                track_id="video",
+                kind="video",
+                label=f"Video ({res_tag})",
+                select_expr=sv,
+                drop_audio="all",
+                drop_subtitle="all",
+                tmp_save_name="track_video",
+            )
+        )
+
+    for idx, aud in enumerate(selected_audios):
+        sa, _ = build_multi_track_selector([aud], probed.audios)
+        short = _short_track_label(aud, probed.audios, idx)
+        tasks.append(
+            TrackTask(
+                track_id=f"audio_{idx}",
+                kind="audio",
+                label=f"Audio ({short})",
+                select_expr=sa,
+                drop_video="all",
+                drop_subtitle="all",
+                language=aud.language,
+                tmp_save_name=f"track_audio_{idx}",
+            )
+        )
+
+    for idx, sub in enumerate(selected_subtitles):
+        ss, _ = build_multi_track_selector([sub], probed.subtitles)
+        short = _short_track_label(sub, probed.subtitles, idx)
+        tasks.append(
+            TrackTask(
+                track_id=f"sub_{idx}",
+                kind="subtitle",
+                label=f"Sub ({short})",
+                select_expr=ss,
+                drop_video="all",
+                drop_audio="all",
+                language=sub.language,
+                tmp_save_name=f"track_sub_{idx}",
+            )
+        )
+    return tasks
+
+
 @dataclass
 class DownloadPlan:
     """Persistent multi-track download blueprint stored inside a job's workspace."""
@@ -63,6 +182,7 @@ class DownloadPlan:
     keep_tracks_after_mux: bool = False
     final_output_path: str = ""
     mux_status: str = "pending"  # "pending" | "running" | "completed" | "failed"
+    available_streams: dict[str, list[dict[str, Any]]] | None = None
 
     @property
     def tmp_dir(self) -> Path:
@@ -80,6 +200,12 @@ class DownloadPlan:
         self.tmp_dir.mkdir(parents=True, exist_ok=True)
         self.tracks_dir.mkdir(parents=True, exist_ok=True)
         Path(self.save_dir).mkdir(parents=True, exist_ok=True)
+
+    def get_probed_streams(self) -> StreamProbeResult | None:
+        return _deserialize_probed_streams(self.available_streams)
+
+    def set_probed_streams(self, probed: StreamProbeResult | None) -> None:
+        self.available_streams = _serialize_probed_streams(probed)
 
     def completed_tracks(self) -> list[TrackTask]:
         return [t for t in self.tracks if t.has_valid_saved_file()]
@@ -124,6 +250,128 @@ class DownloadPlan:
             m_icon = icons.get(self.mux_status, "○")
             parts.append(f"{m_icon} Mux {self.mux_format.upper()}")
         return "   •   ".join(parts)
+
+    def _cleanup_removed_track(self, track: TrackTask) -> None:
+        """Clean up temp segments and saved file for a track the user explicitly removed."""
+        cleanup_track_tmp(self, track)
+        remove_incomplete_track_outputs(self, track)
+        if track.saved_file:
+            p = Path(track.saved_file)
+            try:
+                if p.is_file() and str(self.tracks_dir) in str(p.resolve()):
+                    p.unlink()
+            except OSError:
+                pass
+
+    def apply_stream_selection(
+        self,
+        probed: StreamProbeResult,
+        selected_video: StreamTrack | None,
+        selected_audios: list[StreamTrack],
+        selected_subtitles: list[StreamTrack],
+        mux_format: str | None = None,
+        save_name: str | None = None,
+    ) -> str:
+        """Replace selected tracks while preserving already-downloaded files & segments for kept tracks."""
+        desired = _build_track_tasks_from_selection(
+            probed, selected_video, selected_audios, selected_subtitles
+        )
+        if not desired:
+            raise ValueError("Select at least one video, audio, or subtitle track.")
+
+        self.set_probed_streams(probed)
+        if mux_format and mux_format.lower() in ("mp4", "mkv"):
+            self.mux_format = mux_format.lower()
+            self.options.mux_format = self.mux_format
+        if save_name and save_name.strip():
+            self.save_name = save_name.strip()
+            self.options.save_name = self.save_name
+
+        # Match existing tracks by (kind, select_expr) so kept tracks preserve their saved_file & tmp segments!
+        existing_by_key: dict[tuple[str, str], TrackTask] = {}
+        for old in self.tracks:
+            if old.kind != "all":
+                existing_by_key[(old.kind, old.select_expr)] = old
+
+        used_ids: set[str] = set()
+        used_tmp_names: set[str] = set()
+        kept_old_ids: set[str] = set()
+        new_tracks: list[TrackTask] = []
+
+        # Pass 1: reserve IDs of matched existing tracks
+        matched_map: dict[int, TrackTask] = {}
+        for idx, cand in enumerate(desired):
+            match = existing_by_key.get((cand.kind, cand.select_expr))
+            if match is not None and match.track_id not in kept_old_ids:
+                matched_map[idx] = match
+                kept_old_ids.add(match.track_id)
+                used_ids.add(match.track_id)
+                used_tmp_names.add(match.tmp_save_name)
+
+        # Pass 2: assemble updated track list with unique IDs/tmp names for newly added tracks
+        for idx, cand in enumerate(desired):
+            if idx in matched_map:
+                existing = matched_map[idx]
+                existing.label = cand.label
+                if not existing.has_valid_saved_file():
+                    existing.status = "pending"
+                    existing.error = ""
+                new_tracks.append(existing)
+            else:
+                tid = cand.track_id
+                tname = cand.tmp_save_name
+                suffix = 1
+                while tid in used_ids or tname in used_tmp_names:
+                    tid = f"{cand.kind}_{suffix}"
+                    tname = f"track_{cand.kind}_{suffix}"
+                    suffix += 1
+                cand.track_id = tid
+                cand.tmp_save_name = tname
+                used_ids.add(tid)
+                used_tmp_names.add(tname)
+                new_tracks.append(cand)
+
+        # Clean up disk space for tracks that were deselected/removed
+        for old in self.tracks:
+            if old.track_id not in kept_old_ids:
+                self._cleanup_removed_track(old)
+
+        self.tracks = new_tracks
+        self.mux_status = "pending"
+        self.save_state()
+        return self.track_summary_text()
+
+    def apply_kept_track_ids(
+        self,
+        kept_ids: set[str],
+        mux_format: str | None = None,
+        save_name: str | None = None,
+    ) -> str:
+        """Keep only the specified track_ids from the current plan (fallback when no probed streams exist)."""
+        kept = [t for t in self.tracks if t.track_id in kept_ids]
+        if not kept:
+            raise ValueError("Keep at least one track in the download plan.")
+
+        if mux_format and mux_format.lower() in ("mp4", "mkv"):
+            self.mux_format = mux_format.lower()
+            self.options.mux_format = self.mux_format
+        if save_name and save_name.strip():
+            self.save_name = save_name.strip()
+            self.options.save_name = self.save_name
+
+        for old in self.tracks:
+            if old.track_id not in kept_ids:
+                self._cleanup_removed_track(old)
+
+        for t in kept:
+            if not t.has_valid_saved_file():
+                t.status = "pending"
+                t.error = ""
+
+        self.tracks = kept
+        self.mux_status = "pending"
+        self.save_state()
+        return self.track_summary_text()
 
     def update_source_from_text(self, raw_text: str) -> str:
         """Refresh URL/headers/keys (e.g. after a token expires) while preserving all saved tracks & segments."""
@@ -179,6 +427,7 @@ class DownloadPlan:
             "keep_tracks_after_mux": self.keep_tracks_after_mux,
             "final_output_path": self.final_output_path,
             "mux_status": self.mux_status,
+            "available_streams": self.available_streams,
         }
 
     @classmethod
@@ -243,6 +492,7 @@ class DownloadPlan:
                 task.status = "pending"
             tracks.append(task)
 
+        avail = data.get("available_streams")
         return cls(
             job_id=str(data.get("job_id", uuid.uuid4().hex[:8])),
             workspace_dir=str(data.get("workspace_dir", "")),
@@ -258,6 +508,7 @@ class DownloadPlan:
             keep_tracks_after_mux=bool(data.get("keep_tracks_after_mux", False)),
             final_output_path=str(data.get("final_output_path", "")),
             mux_status=str(data.get("mux_status", "pending")),
+            available_streams=avail if isinstance(avail, dict) else None,
         )
 
 
@@ -286,57 +537,17 @@ def create_download_plan(
     tracks: list[TrackTask] = []
     use_per_track = (
         probed is not None
-        and (len(probed.audios) > 0 or len(probed.subtitles) > 0)
+        and (len(probed.audios) > 0 or len(probed.subtitles) > 0 or len(probed.videos) > 1)
         and not options.live_real_time_merge
     )
 
     if use_per_track and probed is not None:
-        if selected_video is not None and probed.videos:
-            sv, _ = build_video_selector(selected_video, probed.videos)
-            res_tag = selected_video.resolution or "Video"
-            tracks.append(
-                TrackTask(
-                    track_id="video",
-                    kind="video",
-                    label=f"Video ({res_tag})",
-                    select_expr=sv,
-                    drop_audio="all",
-                    drop_subtitle="all",
-                    tmp_save_name="track_video",
-                )
-            )
-
-        for idx, aud in enumerate(selected_audios or []):
-            sa, _ = build_multi_track_selector([aud], probed.audios)
-            short = aud.name or aud.language or f"#{idx + 1}"
-            tracks.append(
-                TrackTask(
-                    track_id=f"audio_{idx}",
-                    kind="audio",
-                    label=f"Audio ({short})",
-                    select_expr=sa,
-                    drop_video="all",
-                    drop_subtitle="all",
-                    language=aud.language,
-                    tmp_save_name=f"track_audio_{idx}",
-                )
-            )
-
-        for idx, sub in enumerate(selected_subtitles or []):
-            ss, _ = build_multi_track_selector([sub], probed.subtitles)
-            short = sub.name or sub.language or f"#{idx + 1}"
-            tracks.append(
-                TrackTask(
-                    track_id=f"sub_{idx}",
-                    kind="subtitle",
-                    label=f"Sub ({short})",
-                    select_expr=ss,
-                    drop_video="all",
-                    drop_audio="all",
-                    language=sub.language,
-                    tmp_save_name=f"track_sub_{idx}",
-                )
-            )
+        tracks = _build_track_tasks_from_selection(
+            probed,
+            selected_video,
+            list(selected_audios or []),
+            list(selected_subtitles or []),
+        )
 
     if not tracks:
         # Single-stage resumable download (e.g. single-variant HLS or user skipped probing)
@@ -363,6 +574,7 @@ def create_download_plan(
         options=options,
         tracks=tracks,
         keep_tracks_after_mux=options.keep_temp_after_mux,
+        available_streams=_serialize_probed_streams(probed),
     )
     plan.save_state()
     return plan

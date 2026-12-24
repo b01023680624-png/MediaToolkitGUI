@@ -398,6 +398,58 @@ class QueueManager(QObject):
         self.resume_job(job_id)
         return summary
 
+    def update_job_tracks(
+        self,
+        job_id: str,
+        *,
+        probed=None,
+        selected_video=None,
+        selected_audios=None,
+        selected_subtitles=None,
+        kept_track_ids: set[str] | None = None,
+        mux_format: str | None = None,
+        save_name: str | None = None,
+        auto_resume: bool = False,
+    ) -> str:
+        """Edit selected tracks (add/remove/switch quality) on a paused/failed/canceled DownloadPlan job."""
+        job = self._job_map.get(job_id)
+        if not job or job.download_plan is None:
+            raise ValueError("This job does not have an editable download plan.")
+        if job.status == JobStatus.RUNNING:
+            raise ValueError("Pause the job first before editing its tracks.")
+
+        plan = job.download_plan
+        if probed is not None:
+            summary = plan.apply_stream_selection(
+                probed=probed,
+                selected_video=selected_video,
+                selected_audios=list(selected_audios or []),
+                selected_subtitles=list(selected_subtitles or []),
+                mux_format=mux_format,
+                save_name=save_name,
+            )
+        elif kept_track_ids is not None:
+            summary = plan.apply_kept_track_ids(
+                kept_track_ids,
+                mux_format=mux_format,
+                save_name=save_name,
+            )
+        else:
+            raise ValueError("Provide either stream selections or kept_track_ids.")
+
+        if save_name and save_name.strip():
+            job.title = f"Download: {plan.save_name}"
+        job.progress = plan.overall_progress()
+        job.detail = "Tracks updated — click Resume to continue"
+        self._append_job_log(job, f"--- Edited tracks: {summary} ---")
+        self.save_persisted_jobs()
+        self.job_updated.emit(job_id)
+        self.queue_changed.emit()
+
+        if auto_resume:
+            self.resume_job(job_id)
+        return summary
+
     def mux_downloaded_so_far(self, job_id: str) -> None:
         """Mux all already-completed tracks of a paused/failed job into the final video file."""
         job = self._job_map.get(job_id)

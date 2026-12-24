@@ -46,6 +46,7 @@ class SettingsTab(QWidget):
 
     settings_saved = Signal()
     detect_requested = Signal(bool)  # clear_manual_overrides
+    clear_history_requested = Signal()
 
     def __init__(self, config_manager: ConfigManager, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -176,6 +177,17 @@ class SettingsTab(QWidget):
         form.addRow("Default Mux Format:", self.mux_fmt_combo)
         form.addRow("", self.del_temp_chk)
         form.addRow("", self.overwrite_chk)
+
+        hist_row = QHBoxLayout()
+        hist_row.setSpacing(8)
+        self.history_count_lbl = QLabel("0 remembered download(s) for duplicate detection")
+        self.history_count_lbl.setObjectName("MutedLabel")
+        self.clear_history_btn = QPushButton("Clear History")
+        self.clear_history_btn.clicked.connect(self._on_clear_history_clicked)
+        hist_row.addWidget(self.history_count_lbl, 1)
+        hist_row.addWidget(self.clear_history_btn)
+        form.addRow("Duplicate History:", hist_row)
+
         prefs_card.body_layout().addLayout(form)
         layout.addWidget(prefs_card)
 
@@ -192,6 +204,24 @@ class SettingsTab(QWidget):
         layout.addStretch()
 
         root.addWidget(make_scroll_page(content))
+
+    def update_history_count(self, count: int) -> None:
+        self.history_count_lbl.setText(
+            f"{count} remembered download(s) for duplicate detection"
+        )
+        self.clear_history_btn.setEnabled(count > 0)
+
+    def _on_clear_history_clicked(self) -> None:
+        reply = QMessageBox.question(
+            self,
+            "Clear Download History?",
+            "Clear the saved list of previously downloaded URLs and titles?\n\n"
+            "(Your actual downloaded video files and current Queue jobs will NOT be deleted.)",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+        )
+        if reply == QMessageBox.StandardButton.Yes:
+            self.clear_history_requested.emit()
+            self.saved_label.setText("Download history cleared.")
 
     def load_from_config(self) -> None:
         cfg = self.config_manager.config

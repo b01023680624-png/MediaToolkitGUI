@@ -23,6 +23,7 @@ from PySide6.QtWidgets import (
 )
 
 from app.core.config import ConfigManager
+from app.core.download_history import DownloadHistory, DuplicateMatch
 from app.core.parser import diagnose_failure
 from app.core.queue_manager import JobStatus, MediaJob, QueueManager
 from app.core.tools import ToolInfo, detect_all_tools
@@ -51,11 +52,16 @@ class MainWindow(QMainWindow):
         super().__init__(parent)
         self.config_manager = config_manager or ConfigManager()
         jobs_state_path = self.config_manager.config_path.parent / "jobs_state.json"
+        history_path = self.config_manager.config_path.parent / "download_history.json"
         self.queue_manager = QueueManager(
             max_concurrent=self.config_manager.config.max_concurrent_jobs,
             state_path=jobs_state_path,
             parent=self,
         )
+        self.download_history = DownloadHistory(history_path)
+        for existing_job in self.queue_manager.jobs():
+            self.download_history.record_job(existing_job)
+
         self.tools: dict[str, ToolInfo] = {}
         self._tracked_job_id: str | None = None
 
@@ -65,6 +71,8 @@ class MainWindow(QMainWindow):
 
         self._build_ui()
         self._connect_signals()
+        self.downloader_tab.set_duplicate_checker(self._check_duplicate_download)
+        self.settings_tab.update_history_count(len(self.download_history.entries()))
         self._apply_theme(self.config_manager.config.theme)
         self.refresh_tools(probe_versions=probe_tools_on_start)
         self._restore_unfinished_banner()
@@ -216,6 +224,7 @@ class MainWindow(QMainWindow):
         self.decrypt_tab.job_submitted.connect(self._on_job_submitted)
         self.settings_tab.settings_saved.connect(self._on_settings_saved)
         self.settings_tab.detect_requested.connect(lambda _: self.refresh_tools(probe_versions=True))
+        self.settings_tab.clear_history_requested.connect(self._clear_download_history)
         self.queue_manager.queue_changed.connect(self._update_queue_badge)
         self.queue_manager.job_updated.connect(self._update_activity_bar)
 
@@ -500,9 +509,28 @@ class MainWindow(QMainWindow):
         dlg.tools_updated.connect(lambda: self.refresh_tools(probe_versions=True))
         dlg.exec()
 
+    def _check_duplicate_download(
+        self, url: str, save_name: str, save_dir: str, mux_format: str
+    ) -> DuplicateMatch | None:
+        return self.download_history.find_duplicate(
+            url=url,
+            save_name=save_name,
+            save_dir=save_dir,
+            mux_format=mux_format,
+            queue_jobs=self.queue_manager.jobs(),
+        )
+
+    def _clear_download_history(self) -> None:
+        self.download_history.clear()
+        self.settings_tab.update_history_count(0)
+        self.downloader_tab.refresh_duplicate_warning()
+
     def _on_job_submitted(self, job: MediaJob, open_queue: bool) -> None:
         self._tracked_job_id = job.job_id
         self.queue_manager.add_job(job, auto_start=True)
+        self.download_history.record_job(job)
+        self.settings_tab.update_history_count(len(self.download_history.entries()))
+        self.downloader_tab.refresh_duplicate_warning()
         self._update_activity_bar(job.job_id)
         if open_queue:
             self._switch_page(3)
@@ -514,7 +542,9 @@ class MainWindow(QMainWindow):
             return
 
         if job.tool_kind == "n_m3u8dl_re":
+            self.download_history.update_job_status(job)
             self.downloader_tab.update_live_progress(job)
+            self.downloader_tab.refresh_duplicate_warning()
 
         if self._tracked_job_id and job_id != self._tracked_job_id:
             return

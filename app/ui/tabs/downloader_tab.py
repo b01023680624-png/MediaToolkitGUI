@@ -5,6 +5,7 @@ from __future__ import annotations
 import shlex
 from datetime import datetime
 from pathlib import Path
+from typing import Callable
 
 from PySide6.QtCore import Qt, QThread, Signal
 from PySide6.QtWidgets import (
@@ -32,6 +33,7 @@ from app.core.commands import (
     parse_lines,
 )
 from app.core.config import AppConfig
+from app.core.download_history import DuplicateMatch
 from app.core.download_pipeline import create_download_plan
 from app.core.parser import ParsedCommand, diagnose_failure, parse_pasted_command
 from app.core.queue_manager import JobStatus, MediaJob
@@ -105,11 +107,19 @@ class DownloaderTab(QWidget):
         self._drop_video = ""
         self._drop_audio = ""
         self._drop_subtitle = ""
+        self._duplicate_checker: Callable[[str, str, str, str], DuplicateMatch | None] | None = None
+        self._current_duplicate: DuplicateMatch | None = None
 
         self._build_ui()
         self.apply_config_defaults(config)
         self._connect_signals()
         self.refresh_preview()
+
+    def set_duplicate_checker(
+        self, checker: Callable[[str, str, str, str], DuplicateMatch | None] | None
+    ) -> None:
+        self._duplicate_checker = checker
+        self.refresh_duplicate_warning()
 
     def set_tools(self, tools: dict[str, ToolInfo]) -> None:
         self._tools = tools
@@ -178,6 +188,24 @@ class DownloaderTab(QWidget):
         sb_l.addWidget(self.status_banner_lbl, 1)
         self.status_banner.setVisible(False)
         source_card.body_layout().addWidget(self.status_banner)
+
+        # Live Duplicate Warning Banner ("Already added before")
+        self.dup_banner = QFrame()
+        self.dup_banner.setObjectName("AlertBanner")
+        db_l = QHBoxLayout(self.dup_banner)
+        db_l.setContentsMargins(12, 8, 12, 8)
+        db_l.setSpacing(8)
+        self.dup_banner_lbl = QLabel("")
+        self.dup_banner_lbl.setObjectName("AlertText")
+        self.dup_banner_lbl.setWordWrap(True)
+        self.dup_view_btn = QPushButton("View in Queue")
+        self.dup_view_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.dup_view_btn.clicked.connect(self._on_view_duplicate_job)
+        self.dup_view_btn.setVisible(False)
+        db_l.addWidget(self.dup_banner_lbl, 1)
+        db_l.addWidget(self.dup_view_btn)
+        self.dup_banner.setVisible(False)
+        source_card.body_layout().addWidget(self.dup_banner)
 
         layout.addWidget(source_card)
 
@@ -845,6 +873,37 @@ class DownloaderTab(QWidget):
         info = self._tools.get("n_m3u8dl_re")
         return info.resolved_path if info and info.resolved_path else "N_m3u8DL-RE"
 
+    def refresh_duplicate_warning(self) -> DuplicateMatch | None:
+        """Check if the current URL / Save Name was already added or downloaded before."""
+        if self._duplicate_checker is None:
+            self._current_duplicate = None
+            self.dup_banner.setVisible(False)
+            return None
+        url = self.url_picker.text().strip()
+        save_name = self.save_name_edit.text().strip()
+        if not url and not save_name:
+            self._current_duplicate = None
+            self.dup_banner.setVisible(False)
+            return None
+        match = self._duplicate_checker(
+            url,
+            save_name,
+            self.save_dir_picker.text().strip(),
+            self.mux_format_combo.currentText(),
+        )
+        self._current_duplicate = match
+        if match is not None:
+            self.dup_banner_lbl.setText(match.banner_text())
+            self.dup_view_btn.setVisible(bool(match.job_id))
+            self.dup_banner.setVisible(True)
+        else:
+            self.dup_banner.setVisible(False)
+        return match
+
+    def _on_view_duplicate_job(self) -> None:
+        if self._current_duplicate and self._current_duplicate.job_id:
+            self.view_logs_requested.emit(self._current_duplicate.job_id)
+
     def refresh_preview(self) -> None:
         hdr_count = len(parse_lines(self.headers_edit.toPlainText()))
         suffix = f" — {hdr_count} header(s) active" if hdr_count else ""
@@ -859,12 +918,41 @@ class DownloaderTab(QWidget):
         except ValueError as exc:
             self.preview_box.set_error(str(exc))
 
+        self.refresh_duplicate_warning()
+
+    def _confirm_duplicate_before_submit(self, match: DuplicateMatch) -> bool:
+        """Warn the user before adding a duplicate download; returns True only if they choose Add Anyway."""
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Icon.Warning)
+        box.setWindowTitle("Already Added Before")
+        box.setText(f'"{match.title}" was already added before.')
+        box.setInformativeText(match.dialog_text())
+
+        cancel_btn = box.addButton("Don't Add", QMessageBox.ButtonRole.RejectRole)
+        view_btn = None
+        if match.job_id:
+            view_btn = box.addButton("View Existing Job", QMessageBox.ButtonRole.ActionRole)
+        add_btn = box.addButton("Add Anyway", QMessageBox.ButtonRole.AcceptRole)
+        box.setDefaultButton(cancel_btn)
+        box.setEscapeButton(cancel_btn)
+        box.exec()
+
+        clicked = box.clickedButton()
+        if view_btn is not None and clicked == view_btn:
+            self.view_logs_requested.emit(match.job_id)
+            return False
+        return clicked == add_btn
+
     def _submit(self, open_queue: bool) -> None:
         opts = self._build_options(ensure_resumable=True)
         try:
             prog, args = build_n_m3u8dl_command(self._resolve_binary(), opts)
         except ValueError as exc:
             QMessageBox.warning(self, "Invalid Input", str(exc))
+            return
+
+        dup_match = self.refresh_duplicate_warning()
+        if dup_match is not None and not self._confirm_duplicate_before_submit(dup_match):
             return
 
         info = self._tools.get("n_m3u8dl_re")
@@ -925,6 +1013,8 @@ class DownloaderTab(QWidget):
         self.extra_args_edit.clear()
         self.live_limit_edit.clear()
         self._probed_streams = None
+        self._current_duplicate = None
         self.streams_card.setVisible(False)
         self.status_banner.setVisible(False)
+        self.dup_banner.setVisible(False)
         self.refresh_preview()

@@ -10,7 +10,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from app.core.commands import DownloaderOptions, build_n_m3u8dl_command
+from app.core.commands import DownloaderOptions, build_n_m3u8dl_command, sanitize_filename
 from app.core.parser import parse_pasted_command
 from app.core.streams import (
     StreamProbeResult,
@@ -284,7 +284,7 @@ class DownloadPlan:
             self.mux_format = mux_format.lower()
             self.options.mux_format = self.mux_format
         if save_name and save_name.strip():
-            self.save_name = save_name.strip()
+            self.save_name = sanitize_filename(save_name)
             self.options.save_name = self.save_name
 
         # Match existing tracks by (kind, select_expr) so kept tracks preserve their saved_file & tmp segments!
@@ -356,7 +356,7 @@ class DownloadPlan:
             self.mux_format = mux_format.lower()
             self.options.mux_format = self.mux_format
         if save_name and save_name.strip():
-            self.save_name = save_name.strip()
+            self.save_name = sanitize_filename(save_name)
             self.options.save_name = self.save_name
 
         for old in self.tracks:
@@ -497,7 +497,7 @@ class DownloadPlan:
             job_id=str(data.get("job_id", uuid.uuid4().hex[:8])),
             workspace_dir=str(data.get("workspace_dir", "")),
             save_dir=str(data.get("save_dir", "")),
-            save_name=str(data.get("save_name", "stream")),
+            save_name=sanitize_filename(str(data.get("save_name", "stream"))),
             mux_enabled=bool(data.get("mux_enabled", True)),
             mux_format=str(data.get("mux_format", "mp4")),
             n_m3u8dl_path=str(data.get("n_m3u8dl_path", "N_m3u8DL-RE")),
@@ -526,8 +526,10 @@ def create_download_plan(
     """Build a track-aware DownloadPlan with a dedicated persistent workspace."""
     jid = job_id or uuid.uuid4().hex[:8]
     save_dir = options.save_dir.strip() or str(Path.home() / "Downloads" / "MediaToolkit")
-    save_name = options.save_name.strip()
-    if not save_name:
+    raw_name = options.save_name.strip()
+    if raw_name:
+        save_name = sanitize_filename(raw_name)
+    else:
         url_stem = Path(options.input_source.split("?")[0]).stem or "stream"
         safe_stem = "".join(c if c.isalnum() or c in "-_" else "_" for c in url_stem)[:32]
         save_name = f"{safe_stem}_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
@@ -709,7 +711,8 @@ def build_final_mux_command(plan: DownloadPlan, tracks_to_mux: list[TrackTask] |
         raise ValueError("No completed tracks are available to mux yet.")
 
     fmt = plan.mux_format.lower() if plan.mux_format.lower() in ("mp4", "mkv") else "mp4"
-    final_path = Path(plan.save_dir) / f"{plan.save_name}.{fmt}"
+    safe_name = sanitize_filename(plan.save_name)
+    final_path = Path(plan.save_dir) / f"{safe_name}.{fmt}"
     final_path.parent.mkdir(parents=True, exist_ok=True)
 
     args: list[str] = ["-hide_banner", "-y"]

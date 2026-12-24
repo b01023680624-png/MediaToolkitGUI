@@ -186,7 +186,10 @@ def parse_pasted_command(raw_text: str) -> ParsedCommand:
             # Handled automatically by configured tool paths
             get_val()
         elif flag_low == "--save-name":
-            result.save_name = get_val()
+            from app.core.commands import sanitize_filename
+
+            raw_name = get_val()
+            result.save_name = sanitize_filename(raw_name, fallback="") if raw_name else ""
         elif flag_low == "--save-dir":
             result.save_dir = get_val()
         elif flag_low == "--tmp-dir":

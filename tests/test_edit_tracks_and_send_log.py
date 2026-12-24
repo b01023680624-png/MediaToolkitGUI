@@ -206,3 +206,72 @@ def test_log_redaction_compact_builder_and_send_log_dialog(
     dlg._copy_for_chat()
     assert "Segment count check not pass" in QApplication.clipboard().text()
     dlg.close()
+
+
+def test_sanitize_filename_prevents_windows_ntfs_ads_zero_kb(tmp_path: Path) -> None:
+    from app.core.commands import sanitize_filename
+    from app.core.download_pipeline import build_final_mux_command
+    from app.core.parser import parse_pasted_command
+
+    assert sanitize_filename("Othello (2022): Full Play") == "Othello (2022) - Full Play"
+    assert sanitize_filename('Bad<>:"/\\|?*Name...') == "Bad_ - _Name"
+    assert sanitize_filename("CON") == "CON_"
+
+    parsed = parse_pasted_command(
+        'N_m3u8DL-RE "https://example.com/p.mpd" --save-name "Othello (2022): Full Play"'
+    )
+    assert parsed.save_name == "Othello (2022) - Full Play"
+    assert ":" not in parsed.save_name
+
+    plan = create_download_plan(
+        options=DownloaderOptions(
+            input_source="https://example.com/p.mpd",
+            save_dir=str(tmp_path),
+            save_name="Othello (2022): Full Play",
+            mux_format="mkv",
+        ),
+        n_m3u8dl_path="N_m3u8DL-RE",
+        ffmpeg_path="ffmpeg",
+        mp4decrypt_path="",
+    )
+    assert plan.save_name == "Othello (2022) - Full Play"
+    fake = plan.tracks_dir / "track_video.mp4"
+    fake.parent.mkdir(parents=True, exist_ok=True)
+    fake.write_bytes(b"vid")
+    plan.tracks[0].saved_file = str(fake)
+    plan.tracks[0].status = "completed"
+    _ff, _args, final_path = build_final_mux_command(plan)
+    assert ":" not in final_path.name
+    assert final_path.name == "Othello (2022) - Full Play.mkv"
+
+
+def test_main_window_send_log_button_opens_dialog(
+    qapp: QApplication, tmp_path: Path, monkeypatch
+) -> None:
+    from app.core.config import ConfigManager
+    from app.ui.main_window import MainWindow
+
+    cfg = ConfigManager(tmp_path / "config.json")
+    win = MainWindow(config_manager=cfg, probe_tools_on_start=False)
+    win.queue_manager.pause_queue()
+
+    job = MediaJob(
+        title="Download: Test",
+        tool_kind="n_m3u8dl_re",
+        program="N_m3u8DL-RE",
+        args=["https://example.com/a.m3u8"],
+        status=JobStatus.COMPLETED,
+    )
+    win.queue_manager.add_job(job, auto_start=False)
+
+    opened_repos: list[str] = []
+    monkeypatch.setattr(
+        SendLogDialog,
+        "exec",
+        lambda self: (opened_repos.append(self.github_repo), 0)[1],
+    )
+
+    win.queue_tab.send_log_btn.click()
+    assert opened_repos == [cfg.config.update_source]
+    win.close()
+

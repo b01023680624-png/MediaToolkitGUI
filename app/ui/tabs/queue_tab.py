@@ -522,8 +522,20 @@ class QueueTab(QWidget):
             self.mux_partial_requested.emit(self._selected_job_id)
 
     def _on_send_log(self) -> None:
-        if self._selected_job_id:
-            self.send_log_requested.emit(self._selected_job_id)
+        jid = self._selected_job_id
+        if not jid:
+            jobs = self.queue.jobs()
+            if jobs:
+                jid = jobs[-1].job_id
+                self.select_job(jid)
+        if not jid:
+            QMessageBox.information(
+                self,
+                "No Job Selected",
+                "Run or select a job in the queue first to send its diagnostic log.",
+            )
+            return
+        self.send_log_requested.emit(jid)
 
     def _line_matches_filter(self, line: str) -> bool:
         mode = self.log_filter_combo.currentText()

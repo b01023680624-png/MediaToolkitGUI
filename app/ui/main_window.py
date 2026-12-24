@@ -291,12 +291,15 @@ class MainWindow(QMainWindow):
         job = self.queue_manager.get_job(job_id)
         if not job:
             return
-        dlg = SendLogDialog(
-            job,
-            github_repo=self.config_manager.config.update_repo,
-            parent=self,
-        )
-        dlg.exec()
+        try:
+            dlg = SendLogDialog(
+                job,
+                github_repo=self.config_manager.config.update_source,
+                parent=self,
+            )
+            dlg.exec()
+        except Exception as exc:
+            QMessageBox.warning(self, "Could Not Open Send Log", str(exc))
 
     def _prompt_update_link_and_resume(self, job_id: str) -> None:
         job = self.queue_manager.get_job(job_id)

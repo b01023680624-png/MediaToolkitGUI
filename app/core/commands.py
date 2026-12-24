@@ -2,12 +2,39 @@
 
 from __future__ import annotations
 
+import re
 import shlex
 import subprocess
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Sequence
+
+_WIN_RESERVED_NAMES = {
+    "CON", "PRN", "AUX", "NUL",
+    *(f"COM{i}" for i in range(1, 10)),
+    *(f"LPT{i}" for i in range(1, 10)),
+}
+
+
+def sanitize_filename(name: str, fallback: str = "stream") -> str:
+    """Make an output filename stem safe on Windows, macOS, and Linux.
+
+    Critically strips colons (:) and other reserved characters so Windows NTFS
+    never writes the video into a hidden Alternate Data Stream (leaving a 0 KB file).
+    """
+    cleaned = name.strip()
+    if not cleaned:
+        return fallback
+    # Turn "Title: Subtitle" into readable "Title - Subtitle" before stripping remaining illegal chars
+    cleaned = re.sub(r"\s*:\s*", " - ", cleaned)
+    cleaned = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', "_", cleaned)
+    cleaned = re.sub(r"\s{2,}", " ", cleaned).strip(" .")
+    if not cleaned:
+        return fallback
+    if cleaned.upper() in _WIN_RESERVED_NAMES:
+        cleaned = f"{cleaned}_"
+    return cleaned[:180]
 
 
 def format_command(executable: str, args: Sequence[str]) -> str:
@@ -131,7 +158,7 @@ def build_n_m3u8dl_command(
     if options.tmp_dir.strip():
         args.extend(["--tmp-dir", options.tmp_dir.strip()])
     if save_name:
-        args.extend(["--save-name", save_name])
+        args.extend(["--save-name", sanitize_filename(save_name)])
 
     for header in headers:
         h = header.strip()

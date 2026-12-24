@@ -680,7 +680,13 @@ def remove_incomplete_track_outputs(plan: DownloadPlan, track: TrackTask) -> Non
 def stage_logs_indicate_failure(lines: list[str]) -> str:
     """Detect N_m3u8DL-RE failure messages even when the process exits with code 0."""
     for raw in reversed(lines):
-        low = raw.lower()
+        low = raw.lower().strip()
+        if not low:
+            continue
+        # Non-fatal N_m3u8DL-RE notices explicitly marked as ignored (e.g., inline HLS
+        # EXT-X-KEY 'data:' DRM PSSH URIs when decrypting via --key + mp4decrypt).
+        if "failed to get key, ignore" in low or ", ignore." in low or ", ignore:" in low:
+            continue
         if "segment count check not pass" in low:
             return raw.strip()
         if "error: failed" in low or "error : failed" in low:

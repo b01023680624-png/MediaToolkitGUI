@@ -304,4 +304,25 @@ def test_track_command_preserves_segments_during_decrypt_and_detects_stage_error
     assert stage_logs_indicate_failure(["10:00:00.000 ERROR: Segment count check not pass, total: 10, downloaded: 8."])
     assert stage_logs_indicate_failure(["10:00:00.000 ERROR: Failed"])
     assert stage_logs_indicate_failure(["10:00:00.000 INFO : Done"]) == ""
+    # Real Vimeo/HLS case: inline 'data:' EXT-X-KEY triggers a non-fatal 'ignore.' notice
+    # while N_m3u8DL-RE still merges & decrypts 100% cleanly via --key + mp4decrypt.
+    assert (
+        stage_logs_indicate_failure(
+            [
+                "13:00:53.234 ERROR: Failed to get KEY, ignore.: One or more errors occurred. (The 'data' scheme is not supported.)",
+                "13:00:53.251 WARN : An unrecognized encryption method is detected, binary merging is automatically enabled",
+                "13:00:53.313 INFO : Binary merging...",
+                "13:00:53.541 INFO : Decrypting using MP4DECRYPT...",
+                "13:00:55.736 INFO : Done",
+            ]
+        )
+        == ""
+    )
+    # Real decryption error AFTER an ignored key notice must still be caught!
+    assert stage_logs_indicate_failure(
+        [
+            "13:00:53.234 ERROR: Failed to get KEY, ignore.: One or more errors occurred. (The 'data' scheme is not supported.)",
+            "13:00:55.700 ERROR: Decryption failed",
+        ]
+    )
 

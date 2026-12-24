@@ -34,6 +34,7 @@ from app.core.commands import (
     parse_lines,
 )
 from app.core.config import AppConfig
+from app.core.download_pipeline import create_download_plan
 from app.core.parser import ParsedCommand, diagnose_failure, parse_pasted_command
 from app.core.queue_manager import JobStatus, MediaJob
 from app.core.streams import (
@@ -80,11 +81,13 @@ class _StreamProbeWorker(QThread):
 
 
 class DownloaderTab(QWidget):
-    """Polished Stream Downloader with interactive Quality/Audio/Subtitle picker and Pause/Resume."""
+    """Polished Stream Downloader with interactive Quality/Audio/Subtitle picker and smart Pause/Resume."""
 
     job_submitted = Signal(object, bool)  # (MediaJob, open_queue_tab)
     pause_requested = Signal(str)  # job_id
     resume_requested = Signal(str)  # job_id
+    update_link_requested = Signal(str)  # job_id
+    mux_partial_requested = Signal(str)  # job_id
     cancel_requested = Signal(str)  # job_id
     view_logs_requested = Signal(str)  # job_id
 
@@ -138,7 +141,7 @@ class DownloaderTab(QWidget):
         title = QLabel("Stream Downloader")
         title.setObjectName("PageTitle")
         subtitle = QLabel(
-            "Paste a stream URL or full N_m3u8DL-RE / curl command, load available Video, Audio & Subtitle tracks, pick what you want, and download with Pause & Resume."
+            "Paste a stream URL or full N_m3u8DL-RE / curl command, pick Video, Audio & Subtitles, and download with smart track-level Pause & Resume."
         )
         subtitle.setObjectName("PageSubtitle")
         subtitle.setWordWrap(True)
@@ -177,7 +180,7 @@ class DownloaderTab(QWidget):
 
         layout.addWidget(source_card)
 
-        # ── Live Download Progress Card with Pause / Resume / Cancel (above the fold!) ─
+        # ── Live Download Progress Card with Pause / Resume / Update Link / Mux ──
         self.progress_card = SectionCard()
         prog_top = QHBoxLayout()
         prog_top.setSpacing(8)
@@ -194,6 +197,14 @@ class DownloaderTab(QWidget):
         self.prog_resume_btn.clicked.connect(self._on_resume_clicked)
         self.prog_resume_btn.setVisible(False)
 
+        self.prog_update_link_btn = QPushButton("Update Link")
+        self.prog_update_link_btn.clicked.connect(self._on_update_link_clicked)
+        self.prog_update_link_btn.setVisible(False)
+
+        self.prog_mux_partial_btn = QPushButton("Mux Downloaded")
+        self.prog_mux_partial_btn.clicked.connect(self._on_mux_partial_clicked)
+        self.prog_mux_partial_btn.setVisible(False)
+
         self.prog_cancel_btn = QPushButton("Cancel")
         self.prog_cancel_btn.setObjectName("DangerButton")
         self.prog_cancel_btn.clicked.connect(self._on_cancel_clicked)
@@ -207,6 +218,8 @@ class DownloaderTab(QWidget):
         prog_top.addWidget(self.prog_title, 1)
         prog_top.addWidget(self.prog_pause_btn)
         prog_top.addWidget(self.prog_resume_btn)
+        prog_top.addWidget(self.prog_update_link_btn)
+        prog_top.addWidget(self.prog_mux_partial_btn)
         prog_top.addWidget(self.prog_cancel_btn)
         prog_top.addWidget(self.prog_open_btn)
         prog_top.addWidget(self.prog_logs_btn)
@@ -216,6 +229,12 @@ class DownloaderTab(QWidget):
         self.prog_bar.setRange(0, 100)
         self.prog_bar.setMinimumHeight(24)
         self.progress_card.body_layout().addWidget(self.prog_bar)
+
+        self.prog_tracks_lbl = QLabel("")
+        self.prog_tracks_lbl.setObjectName("InfoText")
+        self.prog_tracks_lbl.setWordWrap(True)
+        self.prog_tracks_lbl.setVisible(False)
+        self.progress_card.body_layout().addWidget(self.prog_tracks_lbl)
 
         self.prog_detail = QLabel("Starting...")
         self.prog_detail.setObjectName("MutedLabel")
@@ -811,6 +830,12 @@ class DownloaderTab(QWidget):
             self.prog_bar.setValue(pct_val)
             self.prog_bar.setFormat(f"{pct_val}%")
 
+        if job.download_plan is not None and len(job.download_plan.tracks) > 0:
+            self.prog_tracks_lbl.setText(job.download_plan.track_summary_text())
+            self.prog_tracks_lbl.setVisible(True)
+        else:
+            self.prog_tracks_lbl.setVisible(False)
+
         detail_text = job.detail
         if job.status == JobStatus.FAILED:
             hint = diagnose_failure(job.tool_kind, job.logs)
@@ -818,8 +843,11 @@ class DownloaderTab(QWidget):
                 detail_text = f"{job.detail} — {hint}"
         self.prog_detail.setText(detail_text)
 
+        can_resume = job.status in (JobStatus.PAUSED, JobStatus.FAILED, JobStatus.CANCELED)
         self.prog_pause_btn.setVisible(job.status in (JobStatus.RUNNING, JobStatus.QUEUED))
-        self.prog_resume_btn.setVisible(job.status == JobStatus.PAUSED)
+        self.prog_resume_btn.setVisible(can_resume)
+        self.prog_update_link_btn.setVisible(can_resume and job.download_plan is not None)
+        self.prog_mux_partial_btn.setVisible(job.can_mux_partial)
         self.prog_cancel_btn.setVisible(
             job.status in (JobStatus.RUNNING, JobStatus.QUEUED, JobStatus.PAUSED)
         )
@@ -833,6 +861,14 @@ class DownloaderTab(QWidget):
         if self._live_job_id:
             self.resume_requested.emit(self._live_job_id)
 
+    def _on_update_link_clicked(self) -> None:
+        if self._live_job_id:
+            self.update_link_requested.emit(self._live_job_id)
+
+    def _on_mux_partial_clicked(self) -> None:
+        if self._live_job_id:
+            self.mux_partial_requested.emit(self._live_job_id)
+
     def _on_cancel_clicked(self) -> None:
         if self._live_job_id:
             self.cancel_requested.emit(self._live_job_id)
@@ -843,6 +879,31 @@ class DownloaderTab(QWidget):
 
     # ── Command Building & Submit ─────────────────────────────────────────────────
 
+    def _selected_picker_tracks(
+        self,
+    ) -> tuple[StreamTrack | None, list[StreamTrack], list[StreamTrack]]:
+        if self._probed_streams is None:
+            return None, [], []
+        cur_item = self.video_list.currentItem()
+        sel_video: StreamTrack | None = (
+            cur_item.data(Qt.ItemDataRole.UserRole) if cur_item is not None else None
+        )
+        sel_audios: list[StreamTrack] = []
+        for i in range(self.audio_list.count()):
+            it = self.audio_list.item(i)
+            if (it.flags() & Qt.ItemFlag.ItemIsUserCheckable) and it.checkState() == Qt.CheckState.Checked:
+                t = it.data(Qt.ItemDataRole.UserRole)
+                if t is not None:
+                    sel_audios.append(t)
+        sel_subs: list[StreamTrack] = []
+        for i in range(self.sub_list.count()):
+            it = self.sub_list.item(i)
+            if (it.flags() & Qt.ItemFlag.ItemIsUserCheckable) and it.checkState() == Qt.CheckState.Checked:
+                t = it.data(Qt.ItemDataRole.UserRole)
+                if t is not None:
+                    sel_subs.append(t)
+        return sel_video, sel_audios, sel_subs
+
     def _build_options(self, ensure_resumable: bool = False) -> DownloaderOptions:
         ffmpeg_info = self._tools.get("ffmpeg")
         mp4decrypt_info = self._tools.get("mp4decrypt")
@@ -852,7 +913,6 @@ class DownloaderTab(QWidget):
         tmp_dir = self.tmp_dir_picker.text().strip()
 
         if ensure_resumable:
-            # Stable save-name & tmp-dir guarantee Pause/Resume continues from saved segments
             if not save_name:
                 url_stem = Path(self.url_picker.text().split("?")[0]).stem or "stream"
                 safe_stem = "".join(c if c.isalnum() or c in "-_" else "_" for c in url_stem)[:32]
@@ -921,11 +981,6 @@ class DownloaderTab(QWidget):
             QMessageBox.warning(self, "Invalid Input", str(exc))
             return
 
-        if opts.save_dir:
-            Path(opts.save_dir).mkdir(parents=True, exist_ok=True)
-        if opts.tmp_dir:
-            Path(opts.tmp_dir).mkdir(parents=True, exist_ok=True)
-
         info = self._tools.get("n_m3u8dl_re")
         if info and not info.found:
             reply = QMessageBox.question(
@@ -939,14 +994,30 @@ class DownloaderTab(QWidget):
             if reply != QMessageBox.StandardButton.Yes:
                 return
 
-        label = opts.save_name.strip() or Path(args[0].split("?")[0]).name or "Stream Download"
+        ffmpeg_info = self._tools.get("ffmpeg")
+        mp4decrypt_info = self._tools.get("mp4decrypt")
+        sel_vid, sel_auds, sel_subs = self._selected_picker_tracks()
+        plan = create_download_plan(
+            options=opts,
+            n_m3u8dl_path=self._resolve_binary(),
+            ffmpeg_path=ffmpeg_info.resolved_path if ffmpeg_info and ffmpeg_info.resolved_path else "ffmpeg",
+            mp4decrypt_path=mp4decrypt_info.resolved_path if mp4decrypt_info else "",
+            probed=self._probed_streams,
+            selected_video=sel_vid,
+            selected_audios=sel_auds,
+            selected_subtitles=sel_subs,
+        )
+
+        label = plan.save_name or Path(args[0].split("?")[0]).name or "Stream Download"
         job = MediaJob(
+            job_id=plan.job_id,
             title=f"Download: {label}",
             tool_kind="n_m3u8dl_re",
             program=prog,
             args=args,
-            working_dir=opts.save_dir or "",
-            output_hint=opts.save_dir,
+            working_dir=plan.save_dir,
+            output_hint=plan.save_dir,
+            download_plan=plan,
         )
         self.job_submitted.emit(job, open_queue)
 

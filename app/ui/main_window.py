@@ -7,11 +7,14 @@ from PySide6.QtGui import QCloseEvent
 from PySide6.QtWidgets import (
     QApplication,
     QButtonGroup,
+    QDialog,
+    QDialogButtonBox,
     QFrame,
     QHBoxLayout,
     QLabel,
     QMainWindow,
     QMessageBox,
+    QPlainTextEdit,
     QProgressBar,
     QPushButton,
     QStackedWidget,
@@ -45,8 +48,11 @@ class MainWindow(QMainWindow):
     ) -> None:
         super().__init__(parent)
         self.config_manager = config_manager or ConfigManager()
+        jobs_state_path = self.config_manager.config_path.parent / "jobs_state.json"
         self.queue_manager = QueueManager(
-            max_concurrent=self.config_manager.config.max_concurrent_jobs, parent=self
+            max_concurrent=self.config_manager.config.max_concurrent_jobs,
+            state_path=jobs_state_path,
+            parent=self,
         )
         self.tools: dict[str, ToolInfo] = {}
         self._tracked_job_id: str | None = None
@@ -59,6 +65,7 @@ class MainWindow(QMainWindow):
         self._connect_signals()
         self._apply_theme(self.config_manager.config.theme)
         self.refresh_tools(probe_versions=probe_tools_on_start)
+        self._restore_unfinished_banner()
 
     def _build_ui(self) -> None:
         central = QWidget(self)
@@ -189,14 +196,88 @@ class MainWindow(QMainWindow):
         self.downloader_tab.job_submitted.connect(self._on_job_submitted)
         self.downloader_tab.pause_requested.connect(self.queue_manager.pause_job)
         self.downloader_tab.resume_requested.connect(self.queue_manager.resume_job)
+        self.downloader_tab.update_link_requested.connect(self._prompt_update_link_and_resume)
+        self.downloader_tab.mux_partial_requested.connect(self._mux_partial_job)
         self.downloader_tab.cancel_requested.connect(self.queue_manager.cancel_job)
         self.downloader_tab.view_logs_requested.connect(self._open_job_logs)
+        self.queue_tab.update_link_requested.connect(self._prompt_update_link_and_resume)
+        self.queue_tab.mux_partial_requested.connect(self._mux_partial_job)
         self.ffmpeg_tab.job_submitted.connect(self._on_job_submitted)
         self.decrypt_tab.job_submitted.connect(self._on_job_submitted)
         self.settings_tab.settings_saved.connect(self._on_settings_saved)
         self.settings_tab.detect_requested.connect(lambda _: self.refresh_tools(probe_versions=True))
         self.queue_manager.queue_changed.connect(self._update_queue_badge)
         self.queue_manager.job_updated.connect(self._update_activity_bar)
+
+    def _restore_unfinished_banner(self) -> None:
+        self._update_queue_badge()
+        # Surface the most recent paused or failed download right on the Download screen!
+        for job in reversed(self.queue_manager.jobs()):
+            if job.tool_kind == "n_m3u8dl_re" and job.status in (JobStatus.PAUSED, JobStatus.FAILED):
+                self._tracked_job_id = job.job_id
+                self._update_activity_bar(job.job_id)
+                break
+
+    def _prompt_update_link_and_resume(self, job_id: str) -> None:
+        job = self.queue_manager.get_job(job_id)
+        if not job or job.download_plan is None:
+            return
+
+        dlg = QDialog(self)
+        dlg.setWindowTitle(f"Update Link & Resume — {job.title}")
+        dlg.resize(620, 260)
+        v = QVBoxLayout(dlg)
+        v.setContentsMargins(18, 16, 18, 16)
+        v.setSpacing(10)
+
+        info_lbl = QLabel(
+            "Paste a fresh stream URL or full N_m3u8DL-RE / curl command (for example if the old token expired).\n"
+            "All already-completed tracks and downloaded segments will be kept and skipped automatically!"
+        )
+        info_lbl.setWordWrap(True)
+        v.addWidget(info_lbl)
+
+        editor = QPlainTextEdit()
+        editor.setObjectName("CodeBox")
+        editor.setPlaceholderText('Paste new URL or full N_m3u8DL-RE "..." -H "..." --key ... command...')
+        editor.setPlainText(job.download_plan.options.input_source)
+        v.addWidget(editor, 1)
+
+        btns = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
+        )
+        ok_btn = btns.button(QDialogButtonBox.StandardButton.Ok)
+        ok_btn.setText("Save && Resume")
+        ok_btn.setObjectName("SuccessButton")
+        btns.accepted.connect(dlg.accept)
+        btns.rejected.connect(dlg.reject)
+        v.addWidget(btns)
+
+        if dlg.exec() == QDialog.DialogCode.Accepted:
+            try:
+                self.queue_manager.update_job_source_and_resume(job_id, editor.toPlainText())
+            except Exception as exc:
+                QMessageBox.warning(self, "Could Not Update Link", str(exc))
+
+    def _mux_partial_job(self, job_id: str) -> None:
+        job = self.queue_manager.get_job(job_id)
+        if not job or job.download_plan is None:
+            return
+        done = job.download_plan.completed_tracks()
+        names = ", ".join(t.label for t in done)
+        reply = QMessageBox.question(
+            self,
+            "Mux Downloaded Tracks",
+            f"Mux the {len(done)} track(s) already saved on disk?\n\n{names}\n\n"
+            "Missing/failed tracks will be skipped.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+        )
+        if reply != QMessageBox.StandardButton.Yes:
+            return
+        try:
+            self.queue_manager.mux_downloaded_so_far(job_id)
+        except Exception as exc:
+            QMessageBox.warning(self, "Mux Failed", str(exc))
 
     def _open_job_logs(self, job_id: str) -> None:
         self._switch_page(3)
@@ -269,7 +350,11 @@ class MainWindow(QMainWindow):
         self.act_detail.setText(detail_text)
 
         self.act_pause_btn.setVisible(job.status in (JobStatus.QUEUED, JobStatus.RUNNING))
-        self.act_resume_btn.setVisible(job.status == JobStatus.PAUSED)
+        self.act_resume_btn.setVisible(
+            job.status in (JobStatus.PAUSED, JobStatus.FAILED, JobStatus.CANCELED)
+            and job.download_plan is not None
+            or job.status == JobStatus.PAUSED
+        )
         self.act_cancel_btn.setVisible(
             job.status in (JobStatus.QUEUED, JobStatus.RUNNING, JobStatus.PAUSED)
         )

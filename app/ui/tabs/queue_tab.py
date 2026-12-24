@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
@@ -43,7 +43,10 @@ STATUS_VARIANTS = {
 
 
 class QueueTab(QWidget):
-    """Displays and controls all queued, active, and finished batch jobs."""
+    """Displays and controls all queued, active, paused, failed, and completed batch jobs."""
+
+    update_link_requested = Signal(str)
+    mux_partial_requested = Signal(str)
 
     def __init__(self, queue_manager: QueueManager, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -63,7 +66,7 @@ class QueueTab(QWidget):
         title = QLabel("Queue & Logs")
         title.setObjectName("PageTitle")
         subtitle = QLabel(
-            "Track downloads, conversions, and decryptions in real time, retry failed jobs, or inspect console output."
+            "Track downloads, conversions, and decryptions in real time. Paused and failed downloads keep all saved tracks & segments automatically."
         )
         subtitle.setObjectName("PageSubtitle")
         subtitle.setWordWrap(True)
@@ -73,18 +76,18 @@ class QueueTab(QWidget):
         toolbar = QHBoxLayout()
         toolbar.setSpacing(8)
 
-        self.start_btn = QPushButton("Resume")
+        self.start_btn = QPushButton("Resume Queue")
         self.start_btn.setObjectName("SuccessButton")
         self.start_btn.clicked.connect(self.queue.start_queue)
 
-        self.pause_btn = QPushButton("Pause")
+        self.pause_btn = QPushButton("Pause Queue")
         self.pause_btn.clicked.connect(self.queue.pause_queue)
 
         self.stop_all_btn = QPushButton("Cancel All")
         self.stop_all_btn.setObjectName("DangerButton")
         self.stop_all_btn.clicked.connect(self.queue.cancel_all)
 
-        self.clear_btn = QPushButton("Clear Finished")
+        self.clear_btn = QPushButton("Clear Completed")
         self.clear_btn.clicked.connect(self.queue.clear_finished)
 
         conc_lbl = QLabel("Parallel Jobs:")
@@ -131,6 +134,13 @@ class QueueTab(QWidget):
         con_hdr = QHBoxLayout()
         self.console_title = QLabel("Output Console — Select a job above to view logs")
         self.console_title.setObjectName("SectionTitle")
+        self.update_link_btn = QPushButton("Update Link")
+        self.update_link_btn.clicked.connect(self._on_update_link)
+        self.update_link_btn.setVisible(False)
+        self.mux_partial_btn = QPushButton("Mux Downloaded")
+        self.mux_partial_btn.setObjectName("SuccessButton")
+        self.mux_partial_btn.clicked.connect(self._on_mux_partial)
+        self.mux_partial_btn.setVisible(False)
         self.open_dir_btn = QPushButton("Open Folder")
         self.open_dir_btn.clicked.connect(self._open_selected_folder)
         self.copy_cmd_btn = QPushButton("Copy Command")
@@ -138,10 +148,19 @@ class QueueTab(QWidget):
         self.copy_log_btn = QPushButton("Copy Logs")
         self.copy_log_btn.clicked.connect(self._copy_selected_logs)
         con_hdr.addWidget(self.console_title, 1)
+        con_hdr.addWidget(self.update_link_btn)
+        con_hdr.addWidget(self.mux_partial_btn)
         con_hdr.addWidget(self.open_dir_btn)
         con_hdr.addWidget(self.copy_cmd_btn)
         con_hdr.addWidget(self.copy_log_btn)
         console_card.body_layout().addLayout(con_hdr)
+
+        # Per-track checklist strip
+        self.tracks_lbl = QLabel("")
+        self.tracks_lbl.setObjectName("InfoText")
+        self.tracks_lbl.setWordWrap(True)
+        self.tracks_lbl.setVisible(False)
+        console_card.body_layout().addWidget(self.tracks_lbl)
 
         # Human-friendly failure diagnosis banner
         self.diag_banner = QFrame()
@@ -264,6 +283,14 @@ class QueueTab(QWidget):
             cancel_btn.clicked.connect(lambda _=False, jid=job.job_id: self.queue.cancel_job(jid))
             act_l.addWidget(pause_btn)
             act_l.addWidget(cancel_btn)
+        elif job.status in (JobStatus.PAUSED, JobStatus.FAILED, JobStatus.CANCELED) and job.download_plan is not None:
+            resume_btn = QPushButton("Resume")
+            resume_btn.setObjectName("SuccessButton")
+            resume_btn.clicked.connect(lambda _=False, jid=job.job_id: self.queue.resume_job(jid))
+            rem_btn = QPushButton("Remove")
+            rem_btn.clicked.connect(lambda _=False, jid=job.job_id: self.queue.remove_job(jid))
+            act_l.addWidget(resume_btn)
+            act_l.addWidget(rem_btn)
         elif job.status == JobStatus.PAUSED:
             resume_btn = QPushButton("Resume")
             resume_btn.setObjectName("SuccessButton")
@@ -312,6 +339,20 @@ class QueueTab(QWidget):
             return
         self.console_title.setText(f"Output — {job.title}  [{job.status.value}]")
         self.open_dir_btn.setEnabled(bool(job.output_hint or job.working_dir))
+
+        can_update_link = (
+            job.download_plan is not None
+            and job.status in (JobStatus.PAUSED, JobStatus.FAILED, JobStatus.CANCELED)
+        )
+        self.update_link_btn.setVisible(can_update_link)
+        self.mux_partial_btn.setVisible(job.can_mux_partial)
+
+        if job.download_plan is not None and job.download_plan.tracks:
+            self.tracks_lbl.setText(job.download_plan.track_summary_text())
+            self.tracks_lbl.setVisible(True)
+        else:
+            self.tracks_lbl.setVisible(False)
+
         if job.status == JobStatus.FAILED:
             hint = diagnose_failure(job.tool_kind, job.logs)
             if hint:
@@ -321,6 +362,14 @@ class QueueTab(QWidget):
                 self.diag_banner.setVisible(False)
         else:
             self.diag_banner.setVisible(False)
+
+    def _on_update_link(self) -> None:
+        if self._selected_job_id:
+            self.update_link_requested.emit(self._selected_job_id)
+
+    def _on_mux_partial(self) -> None:
+        if self._selected_job_id:
+            self.mux_partial_requested.emit(self._selected_job_id)
 
     def _load_selected_logs(self) -> None:
         if not self._selected_job_id:

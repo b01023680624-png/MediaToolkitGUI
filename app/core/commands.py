@@ -57,6 +57,9 @@ class DownloaderOptions:
     select_video: str = ""
     select_audio: str = ""
     select_subtitle: str = ""
+    drop_video: str = ""
+    drop_audio: str = ""
+    drop_subtitle: str = ""
     keys: list[str] = field(default_factory=list)
     key_text_file: str = ""
     decryption_engine: str = "MP4DECRYPT"
@@ -155,6 +158,12 @@ def build_n_m3u8dl_command(
         args.extend(["-sa", select_audio])
     if select_subtitle:
         args.extend(["-ss", select_subtitle])
+    if options.drop_video.strip():
+        args.extend(["-dv", options.drop_video.strip()])
+    if options.drop_audio.strip():
+        args.extend(["-da", options.drop_audio.strip()])
+    if options.drop_subtitle.strip():
+        args.extend(["-ds", options.drop_subtitle.strip()])
 
     clean_keys = [k.strip() for k in keys if k.strip()]
     for key in clean_keys:

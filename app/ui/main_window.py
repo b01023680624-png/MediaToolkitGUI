@@ -160,6 +160,13 @@ class MainWindow(QMainWindow):
         self.act_open_btn.clicked.connect(self._open_tracked_folder)
         self.act_logs_btn = QPushButton("View Logs")
         self.act_logs_btn.clicked.connect(self._view_tracked_logs)
+        self.act_pause_btn = QPushButton("Pause")
+        self.act_pause_btn.setObjectName("WarningButton")
+        self.act_pause_btn.clicked.connect(self._pause_tracked_job)
+        self.act_resume_btn = QPushButton("Resume")
+        self.act_resume_btn.setObjectName("SuccessButton")
+        self.act_resume_btn.clicked.connect(self._resume_tracked_job)
+        self.act_resume_btn.setVisible(False)
         self.act_cancel_btn = QPushButton("Cancel")
         self.act_cancel_btn.setObjectName("DangerButton")
         self.act_cancel_btn.clicked.connect(self._cancel_tracked_job)
@@ -168,6 +175,8 @@ class MainWindow(QMainWindow):
         act_layout.addWidget(self.act_title)
         act_layout.addWidget(self.act_detail, 1)
         act_layout.addWidget(self.act_progress)
+        act_layout.addWidget(self.act_pause_btn)
+        act_layout.addWidget(self.act_resume_btn)
         act_layout.addWidget(self.act_open_btn)
         act_layout.addWidget(self.act_logs_btn)
         act_layout.addWidget(self.act_cancel_btn)
@@ -178,6 +187,8 @@ class MainWindow(QMainWindow):
     def _connect_signals(self) -> None:
         self.nav_group.idClicked.connect(self._switch_page)
         self.downloader_tab.job_submitted.connect(self._on_job_submitted)
+        self.downloader_tab.pause_requested.connect(self.queue_manager.pause_job)
+        self.downloader_tab.resume_requested.connect(self.queue_manager.resume_job)
         self.downloader_tab.cancel_requested.connect(self.queue_manager.cancel_job)
         self.downloader_tab.view_logs_requested.connect(self._open_job_logs)
         self.ffmpeg_tab.job_submitted.connect(self._on_job_submitted)
@@ -243,6 +254,7 @@ class MainWindow(QMainWindow):
         variant = {
             JobStatus.QUEUED: "muted",
             JobStatus.RUNNING: "info",
+            JobStatus.PAUSED: "warn",
             JobStatus.COMPLETED: "ok",
             JobStatus.FAILED: "error",
             JobStatus.CANCELED: "warn",
@@ -256,9 +268,20 @@ class MainWindow(QMainWindow):
                 detail_text = hint
         self.act_detail.setText(detail_text)
 
-        is_active = job.status in (JobStatus.QUEUED, JobStatus.RUNNING)
-        self.act_cancel_btn.setVisible(is_active)
+        self.act_pause_btn.setVisible(job.status in (JobStatus.QUEUED, JobStatus.RUNNING))
+        self.act_resume_btn.setVisible(job.status == JobStatus.PAUSED)
+        self.act_cancel_btn.setVisible(
+            job.status in (JobStatus.QUEUED, JobStatus.RUNNING, JobStatus.PAUSED)
+        )
         self.act_open_btn.setVisible(bool(job.output_hint or job.working_dir))
+
+    def _pause_tracked_job(self) -> None:
+        if self._tracked_job_id:
+            self.queue_manager.pause_job(self._tracked_job_id)
+
+    def _resume_tracked_job(self) -> None:
+        if self._tracked_job_id:
+            self.queue_manager.resume_job(self._tracked_job_id)
 
     def _open_tracked_folder(self) -> None:
         if not self._tracked_job_id:

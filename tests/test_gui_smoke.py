@@ -17,14 +17,6 @@ from app.core.queue_manager import JobStatus, MediaJob, QueueManager
 from app.ui.main_window import MainWindow
 
 
-@pytest.fixture(scope="module")
-def qapp() -> QApplication:
-    app = QApplication.instance()
-    if app is None:
-        app = QApplication([])
-    return app  # type: ignore[return-value]
-
-
 def test_main_window_and_all_tabs_instantiate(qapp: QApplication, tmp_path: Path) -> None:
     cfg_mgr = ConfigManager(tmp_path / "config.json")
     win = MainWindow(config_manager=cfg_mgr, probe_tools_on_start=False)
@@ -67,9 +59,14 @@ def test_queue_manager_runs_real_subprocess(qapp: QApplication) -> None:
             loop.quit()
 
     qm.job_updated.connect(check_done)
-    QTimer.singleShot(5000, loop.quit)
+    timer = QTimer()
+    timer.setSingleShot(True)
+    timer.timeout.connect(loop.quit)
+    timer.start(5000)
     qm.add_job(job, auto_start=True)
     loop.exec()
+    timer.stop()
+    qapp.processEvents()
 
     assert job.status == JobStatus.COMPLETED
     assert job.progress == 100.0

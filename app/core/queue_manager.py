@@ -1,4 +1,4 @@
-"""Batch job queue engine supporting sequential or parallel CLI job execution."""
+"""Batch job queue engine supporting per-job Pause/Resume, cancellation, and concurrency."""
 
 from __future__ import annotations
 
@@ -16,6 +16,7 @@ from app.core.runner import ProcessRunner
 class JobStatus(str, Enum):
     QUEUED = "Queued"
     RUNNING = "Running"
+    PAUSED = "Paused"
     COMPLETED = "Completed"
     FAILED = "Failed"
     CANCELED = "Canceled"
@@ -45,7 +46,7 @@ class MediaJob:
 
 
 class QueueManager(QObject):
-    """Manages queued, running, and completed media jobs with configurable concurrency."""
+    """Manages queued, running, paused, and completed media jobs with configurable concurrency."""
 
     job_added = Signal(str)
     job_updated = Signal(str)
@@ -58,6 +59,7 @@ class QueueManager(QObject):
         self._jobs: list[MediaJob] = []
         self._job_map: dict[str, MediaJob] = {}
         self._runners: dict[str, ProcessRunner] = {}
+        self._pausing_ids: set[str] = set()
         self._paused = False
 
     @property
@@ -104,15 +106,48 @@ class QueueManager(QObject):
         self._paused = True
         self.queue_changed.emit()
 
-    def cancel_job(self, job_id: str) -> None:
+    def pause_job(self, job_id: str) -> None:
+        """Pause a running or queued job (preserving downloaded temp segments for clean Resume)."""
         job = self._job_map.get(job_id)
         if not job:
             return
         if job_id in self._runners:
-            job.detail = "Canceling..."
+            self._pausing_ids.add(job_id)
+            job.detail = "Pausing..."
             self.job_updated.emit(job_id)
             self._runners[job_id].cancel()
         elif job.status == JobStatus.QUEUED:
+            job.status = JobStatus.PAUSED
+            job.detail = "Paused"
+            self.job_updated.emit(job_id)
+            self.queue_changed.emit()
+
+    def resume_job(self, job_id: str) -> None:
+        """Resume a paused job cleanly from its preserved temp directory."""
+        job = self._job_map.get(job_id)
+        if not job or job.status != JobStatus.PAUSED:
+            return
+        job.status = JobStatus.QUEUED
+        job.exit_code = None
+        job.detail = "Resuming..."
+        line = "--- Resuming download from saved progress ---"
+        job.logs.append(line)
+        self.job_log_appended.emit(job_id, line)
+        self.job_updated.emit(job_id)
+        self.queue_changed.emit()
+        if not self._paused:
+            self._schedule()
+
+    def cancel_job(self, job_id: str) -> None:
+        job = self._job_map.get(job_id)
+        if not job:
+            return
+        self._pausing_ids.discard(job_id)
+        if job_id in self._runners:
+            job.detail = "Canceling..."
+            self.job_updated.emit(job_id)
+            self._runners[job_id].cancel()
+        elif job.status in (JobStatus.QUEUED, JobStatus.PAUSED):
             job.status = JobStatus.CANCELED
             job.detail = "Canceled"
             self.job_updated.emit(job_id)
@@ -121,7 +156,7 @@ class QueueManager(QObject):
     def cancel_all(self) -> None:
         self._paused = True
         for job in list(self._jobs):
-            if job.status in (JobStatus.QUEUED, JobStatus.RUNNING):
+            if job.status in (JobStatus.QUEUED, JobStatus.RUNNING, JobStatus.PAUSED):
                 self.cancel_job(job.job_id)
         self.queue_changed.emit()
 
@@ -152,7 +187,7 @@ class QueueManager(QObject):
         """Remove completed, failed, and canceled jobs from the list."""
         keep: list[MediaJob] = []
         for job in self._jobs:
-            if job.status in (JobStatus.QUEUED, JobStatus.RUNNING):
+            if job.status in (JobStatus.QUEUED, JobStatus.RUNNING, JobStatus.PAUSED):
                 keep.append(job)
             else:
                 self._job_map.pop(job.job_id, None)
@@ -174,9 +209,11 @@ class QueueManager(QObject):
         runner = ProcessRunner(job.tool_kind, self)
         self._runners[job.job_id] = runner
 
+        is_resume = job.progress > 0 and job.detail == "Resuming..."
         job.status = JobStatus.RUNNING
-        job.progress = 0.0
-        job.detail = "Starting..."
+        if not is_resume:
+            job.progress = -1.0 if job.tool_kind == "n_m3u8dl_re" else 0.0
+            job.detail = "Starting..."
         header_line = f"$ {job.command_preview}"
         job.logs.append(header_line)
         self.job_log_appended.emit(job.job_id, header_line)
@@ -221,7 +258,7 @@ class QueueManager(QObject):
 
     def _on_error(self, job_id: str, message: str) -> None:
         job = self._job_map.get(job_id)
-        if not job:
+        if not job or job_id in self._pausing_ids:
             return
         err_line = f"[ERROR] {message}"
         job.logs.append(err_line)
@@ -234,10 +271,17 @@ class QueueManager(QObject):
         if runner is not None:
             runner.deleteLater()
 
+        was_paused = job_id in self._pausing_ids
+        self._pausing_ids.discard(job_id)
+
         job = self._job_map.get(job_id)
         if job:
             job.exit_code = exit_code
-            if was_canceled:
+            if was_paused:
+                job.status = JobStatus.PAUSED
+                pct_str = f"{job.progress:.1f}%" if job.progress >= 0 else "starting"
+                job.detail = f"Paused at {pct_str} — click Resume to continue"
+            elif was_canceled:
                 job.status = JobStatus.CANCELED
                 job.detail = "Canceled by user"
             elif exit_code == 0:

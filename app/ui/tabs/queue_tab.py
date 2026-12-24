@@ -35,6 +35,7 @@ TOOL_LABELS = {
 STATUS_VARIANTS = {
     JobStatus.QUEUED: "muted",
     JobStatus.RUNNING: "info",
+    JobStatus.PAUSED: "warn",
     JobStatus.COMPLETED: "ok",
     JobStatus.FAILED: "error",
     JobStatus.CANCELED: "warn",
@@ -255,9 +256,22 @@ class QueueTab(QWidget):
         act_l.setSpacing(4)
 
         if job.status in (JobStatus.QUEUED, JobStatus.RUNNING):
+            pause_btn = QPushButton("Pause")
+            pause_btn.setObjectName("WarningButton")
+            pause_btn.clicked.connect(lambda _=False, jid=job.job_id: self.queue.pause_job(jid))
             cancel_btn = QPushButton("Cancel")
             cancel_btn.setObjectName("DangerButton")
             cancel_btn.clicked.connect(lambda _=False, jid=job.job_id: self.queue.cancel_job(jid))
+            act_l.addWidget(pause_btn)
+            act_l.addWidget(cancel_btn)
+        elif job.status == JobStatus.PAUSED:
+            resume_btn = QPushButton("Resume")
+            resume_btn.setObjectName("SuccessButton")
+            resume_btn.clicked.connect(lambda _=False, jid=job.job_id: self.queue.resume_job(jid))
+            cancel_btn = QPushButton("Cancel")
+            cancel_btn.setObjectName("DangerButton")
+            cancel_btn.clicked.connect(lambda _=False, jid=job.job_id: self.queue.cancel_job(jid))
+            act_l.addWidget(resume_btn)
             act_l.addWidget(cancel_btn)
         else:
             retry_btn = QPushButton("Retry")

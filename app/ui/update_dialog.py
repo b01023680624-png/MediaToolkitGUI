@@ -254,15 +254,35 @@ class UpdateDialog(QDialog):
             self._restart_application(outcome)
 
     def _restart_application(self, outcome: dict[str, str]) -> None:
+        import os
+
+        clean_env = {
+            k: v
+            for k, v in os.environ.items()
+            if not k.startswith(("_MEI", "_PYI_")) and k not in ("PYTHONHOME", "PYTHONPATH")
+        }
+        # Also remove the old PyInstaller _MEI temp dir from PATH so Windows never resolves old DLLs
+        meipass = getattr(sys, "_MEIPASS", "")
+        if meipass and "PATH" in clean_env:
+            clean_env["PATH"] = os.pathsep.join(
+                p for p in clean_env["PATH"].split(os.pathsep) if os.path.normcase(p) != os.path.normcase(meipass)
+            )
+
         mode = outcome.get("mode", "source")
         if mode == "frozen_win" and outcome.get("script"):
-            creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            flags = (
+                getattr(subprocess, "CREATE_NO_WINDOW", 0)
+                | getattr(subprocess, "DETACHED_PROCESS", 0)
+                | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+            )
             subprocess.Popen(
                 ["cmd.exe", "/c", outcome["script"]],
-                creationflags=creationflags,
+                env=clean_env,
+                close_fds=True,
+                creationflags=flags,
             )
         elif mode == "frozen_unix":
-            QProcess.startDetached(sys.executable, sys.argv[1:])
+            subprocess.Popen([sys.executable, *sys.argv[1:]], env=clean_env, close_fds=True)
         else:
             main_script = str(Path(__file__).resolve().parents[2] / "main.py")
             QProcess.startDetached(sys.executable, [main_script])

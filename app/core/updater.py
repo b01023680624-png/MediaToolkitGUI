@@ -161,11 +161,14 @@ def check_for_update(
                 picked = _pick_release_asset(assets, is_frozen)
                 zipball = str(rel.get("zipball_url", ""))
                 dl_url, kind = picked if picked else (zipball, "zip")
-                is_newer = (
-                    _parse_version_tuple(tag) > _parse_version_tuple(APP_VERSION)
-                    or (installed_commit and installed_commit != tag)
-                )
-                if dl_url and (is_newer or not installed_commit):
+                if installed_commit and installed_commit == tag:
+                    is_newer = False
+                else:
+                    is_newer = (
+                        _parse_version_tuple(tag) > _parse_version_tuple(APP_VERSION)
+                        or bool(installed_commit and installed_commit != tag)
+                    )
+                if dl_url:
                     notes = str(rel.get("name") or tag).strip()
                     return UpdateCheckResult(
                         update_available=is_newer,
@@ -357,11 +360,20 @@ def apply_update(
                 log_cb(f"Replaced executable: {current_exe}")
             return {"mode": "frozen_unix", "script": ""}
 
-        # Windows cannot overwrite a running .exe; stage a tiny self-deleting swapper script with retries
+        # Windows cannot overwrite a running .exe; stage a tiny self-deleting swapper script with retries.
+        # Clear PyInstaller's inherited _MEI/_PYI env vars so the new EXE unpacks its own fresh temp dir!
         bat_path = Path(tempfile.gettempdir()) / "mediatoolkit_apply_update.bat"
         bat_path.write_text(
             "@echo off\n"
             "setlocal\n"
+            "set _MEIPASS=\n"
+            "set _MEIPASS2=\n"
+            "set _PYI_APPLICATION_HOME_DIR=\n"
+            "set _PYI_ARCHIVE_FILE=\n"
+            "set _PYI_PARENT_PROCESS_LEVEL=\n"
+            "set _PYI_SPLASH_IPC=\n"
+            "set PYTHONHOME=\n"
+            "set PYTHONPATH=\n"
             "set RETRIES=0\n"
             ":retry\n"
             "timeout /t 1 /nobreak >nul\n"
@@ -370,7 +382,7 @@ def apply_update(
             "  set /a RETRIES+=1\n"
             "  if %RETRIES% LSS 15 goto retry\n"
             ")\n"
-            f'start "" "{current_exe}"\n'
+            f'start "" /D "{current_exe.parent}" "{current_exe}"\n'
             'del "%~f0"\n',
             encoding="utf-8",
         )

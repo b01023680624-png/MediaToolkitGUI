@@ -72,3 +72,34 @@ def test_local_zip_check_and_apply(tmp_path: Path) -> None:
     outcome = apply_update(check, app_root=app_root, frozen=False)
     assert outcome["mode"] == "source"
     assert (app_root / "main.py").read_text(encoding="utf-8") == "v2"
+
+
+def test_release_up_to_date_does_not_reupdate() -> None:
+    from unittest.mock import patch
+
+    fake_release = {
+        "tag_name": "v1.1.1-build.4",
+        "name": "MediaToolkit GUI v1.1.1-build.4",
+        "assets": [
+            {
+                "name": "MediaToolkitGUI.exe",
+                "browser_download_url": "https://example.com/MediaToolkitGUI.exe",
+            }
+        ],
+        "zipball_url": "https://example.com/src.zip",
+    }
+    with patch("app.core.updater._http_json", return_value=fake_release):
+        already = check_for_update(
+            "alice/MediaToolkitGUI",
+            installed_commit="v1.1.1-build.4",
+            frozen=True,
+        )
+        assert already.update_available is False
+        assert already.latest_label == "v1.1.1-build.4"
+
+        newer = check_for_update(
+            "alice/MediaToolkitGUI",
+            installed_commit="v1.1.0-build.3",
+            frozen=True,
+        )
+        assert newer.update_available is True

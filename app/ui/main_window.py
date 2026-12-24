@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from PySide6.QtCore import Qt
-from PySide6.QtGui import QCloseEvent
+from PySide6.QtCore import Qt, QUrl
+from PySide6.QtGui import QCloseEvent, QDesktopServices
 from PySide6.QtWidgets import (
     QApplication,
     QButtonGroup,
@@ -11,6 +11,7 @@ from PySide6.QtWidgets import (
     QDialogButtonBox,
     QFrame,
     QHBoxLayout,
+    QInputDialog,
     QLabel,
     QMainWindow,
     QMessageBox,
@@ -22,6 +23,11 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from app.core.browser_bridge import (
+    BrowserBridgeServer,
+    StreamImportPayload,
+    detect_clipboard_stream,
+)
 from app.core.config import ConfigManager
 from app.core.parser import diagnose_failure
 from app.core.queue_manager import JobStatus, MediaJob, QueueManager
@@ -46,6 +52,7 @@ class MainWindow(QMainWindow):
         self,
         config_manager: ConfigManager | None = None,
         probe_tools_on_start: bool = True,
+        start_bridge: bool = True,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
@@ -58,6 +65,14 @@ class MainWindow(QMainWindow):
         )
         self.tools: dict[str, ToolInfo] = {}
         self._tracked_job_id: str | None = None
+        self._pending_clip_payload: StreamImportPayload | None = None
+        self._last_seen_clip_text: str = ""
+        self._start_bridge = start_bridge
+
+        self.bridge_server = BrowserBridgeServer(
+            jobs_provider=self._snapshot_jobs_for_bridge,
+            parent=self,
+        )
 
         self.setWindowTitle(f"{APP_NAME} v{APP_VERSION}")
         self.resize(1100, 760)
@@ -66,6 +81,8 @@ class MainWindow(QMainWindow):
         self._build_ui()
         self._connect_signals()
         self._apply_theme(self.config_manager.config.theme)
+        self._sync_clip_watch_button()
+        self._apply_bridge_settings()
         self.refresh_tools(probe_versions=probe_tools_on_start)
         self._restore_unfinished_banner()
 
@@ -81,13 +98,14 @@ class MainWindow(QMainWindow):
         top_bar = QFrame(self)
         top_bar.setObjectName("TopBar")
         top_layout = QHBoxLayout(top_bar)
-        top_layout.setContentsMargins(20, 10, 20, 10)
-        top_layout.setSpacing(8)
+        top_layout.setContentsMargins(16, 10, 16, 10)
+        top_layout.setSpacing(6)
 
         brand = QLabel(APP_NAME)
         brand.setObjectName("AppTitle")
+        brand.setMinimumWidth(brand.sizeHint().width() + 4)
         top_layout.addWidget(brand)
-        top_layout.addSpacing(14)
+        top_layout.addSpacing(8)
 
         self.nav_group = QButtonGroup(self)
         self.nav_group.setExclusive(True)
@@ -112,6 +130,16 @@ class MainWindow(QMainWindow):
         self.nav_buttons[0].setChecked(True)
         top_layout.addStretch()
 
+        # Quick Smart Clipboard Watcher toggle
+        self.clip_watch_btn = QPushButton("Clip: ON", top_bar)
+        self.clip_watch_btn.setCheckable(True)
+        self.clip_watch_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.clip_watch_btn.setToolTip(
+            "Smart Clipboard Watcher: automatically detect copied N_m3u8DL-RE commands & stream URLs"
+        )
+        self.clip_watch_btn.clicked.connect(self._toggle_clipboard_watch)
+        top_layout.addWidget(self.clip_watch_btn)
+
         # Compact clickable Tools Health pill
         self.tools_pill = StatusPill("Checking tools...", "muted")
         self.tools_pill.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -131,6 +159,45 @@ class MainWindow(QMainWindow):
         top_layout.addWidget(self.theme_btn)
 
         root_layout.addWidget(top_bar)
+
+        # Global Smart Clipboard Import Banner (visible from any tab when a stream/command is copied)
+        self.clip_banner_wrap = QWidget(self)
+        cbw_l = QVBoxLayout(self.clip_banner_wrap)
+        cbw_l.setContentsMargins(20, 10, 20, 0)
+        cbw_l.setSpacing(0)
+
+        self.clip_banner = QFrame(self.clip_banner_wrap)
+        self.clip_banner.setObjectName("InfoBanner")
+        cb_l = QHBoxLayout(self.clip_banner)
+        cb_l.setContentsMargins(14, 9, 14, 9)
+        cb_l.setSpacing(8)
+
+        self.clip_banner_lbl = QLabel("")
+        self.clip_banner_lbl.setObjectName("InfoText")
+        self.clip_banner_lbl.setWordWrap(True)
+
+        self.clip_import_btn = QPushButton("Import && Load Streams")
+        self.clip_import_btn.setObjectName("PrimaryButton")
+        self.clip_import_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.clip_import_btn.clicked.connect(self._accept_clipboard_import)
+
+        self.clip_update_job_btn = QPushButton("Update Expired Job")
+        self.clip_update_job_btn.setObjectName("SuccessButton")
+        self.clip_update_job_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.clip_update_job_btn.clicked.connect(self._apply_clipboard_to_expired_job)
+        self.clip_update_job_btn.setVisible(False)
+
+        self.clip_dismiss_btn = QPushButton("Dismiss")
+        self.clip_dismiss_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.clip_dismiss_btn.clicked.connect(self._dismiss_clipboard_banner)
+
+        cb_l.addWidget(self.clip_banner_lbl, 1)
+        cb_l.addWidget(self.clip_import_btn)
+        cb_l.addWidget(self.clip_update_job_btn)
+        cb_l.addWidget(self.clip_dismiss_btn)
+        cbw_l.addWidget(self.clip_banner)
+        self.clip_banner_wrap.setVisible(False)
+        root_layout.addWidget(self.clip_banner_wrap)
 
         # Stacked Page Content
         self.stack = QStackedWidget(self)
@@ -204,6 +271,7 @@ class MainWindow(QMainWindow):
         self.downloader_tab.cancel_requested.connect(self._request_cancel_job)
         self.downloader_tab.view_logs_requested.connect(self._open_job_logs)
         self.downloader_tab.send_log_requested.connect(self._open_send_log_dialog)
+        self.downloader_tab.open_in_browser_requested.connect(self._on_open_in_browser)
         self.queue_tab.edit_tracks_requested.connect(self._open_edit_tracks_dialog)
         self.queue_tab.update_link_requested.connect(self._prompt_update_link_and_resume)
         self.queue_tab.mux_partial_requested.connect(self._mux_partial_job)
@@ -218,6 +286,13 @@ class MainWindow(QMainWindow):
         self.settings_tab.detect_requested.connect(lambda _: self.refresh_tools(probe_versions=True))
         self.queue_manager.queue_changed.connect(self._update_queue_badge)
         self.queue_manager.job_updated.connect(self._update_activity_bar)
+
+        self.bridge_server.import_received.connect(self._on_bridge_import)
+        self.bridge_server.update_link_received.connect(self._on_bridge_update_link)
+
+        clip = QApplication.clipboard()
+        if clip is not None:
+            clip.dataChanged.connect(self._on_clipboard_changed)
 
     def _restore_unfinished_banner(self) -> None:
         self._update_queue_badge()
@@ -582,12 +657,198 @@ class MainWindow(QMainWindow):
         if self._tracked_job_id:
             self._request_cancel_job(self._tracked_job_id)
 
+    # ── Smart Clipboard Watcher & Browser Extension Bridge ────────────────────────
+
+    def _sync_clip_watch_button(self) -> None:
+        enabled = bool(self.config_manager.config.clipboard_watch_enabled)
+        self.clip_watch_btn.setChecked(enabled)
+        self.clip_watch_btn.setText("Clip: ON" if enabled else "Clip: OFF")
+
+    def _toggle_clipboard_watch(self, checked: bool) -> None:
+        self.config_manager.config.clipboard_watch_enabled = bool(checked)
+        self.config_manager.save()
+        self._sync_clip_watch_button()
+        self.settings_tab.load_from_config()
+        if not checked:
+            self._dismiss_clipboard_banner()
+
+    def _apply_bridge_settings(self) -> None:
+        cfg = self.config_manager.config
+        if not self._start_bridge or not cfg.local_api_enabled:
+            self.bridge_server.stop()
+            self.settings_tab.update_bridge_status(False, cfg.local_api_port, "")
+            return
+        ok, msg = self.bridge_server.start(port=cfg.local_api_port, token=cfg.local_api_token)
+        self.settings_tab.update_bridge_status(
+            ok,
+            self.bridge_server.port if ok else cfg.local_api_port,
+            "" if ok else msg,
+        )
+
+    def _resumable_download_jobs(self) -> list[MediaJob]:
+        return [
+            j
+            for j in reversed(self.queue_manager.jobs())
+            if j.download_plan is not None
+            and j.status in (JobStatus.PAUSED, JobStatus.FAILED, JobStatus.CANCELED)
+        ]
+
+    def _snapshot_jobs_for_bridge(self) -> list[dict[str, object]]:
+        items: list[dict[str, object]] = []
+        for j in reversed(self.queue_manager.jobs()):
+            plan = j.download_plan
+            resumable = bool(
+                plan is not None
+                and j.status in (JobStatus.PAUSED, JobStatus.FAILED, JobStatus.CANCELED)
+            )
+            items.append(
+                {
+                    "job_id": j.job_id,
+                    "title": j.title,
+                    "status": j.status.value,
+                    "progress": round(j.progress, 1),
+                    "resumable": resumable,
+                    "completed_tracks": len(plan.completed_tracks()) if plan else 0,
+                    "total_tracks": len(plan.tracks) if plan else 0,
+                }
+            )
+        return items
+
+    def _on_clipboard_changed(self) -> None:
+        if not self.config_manager.config.clipboard_watch_enabled:
+            return
+        clip = QApplication.clipboard()
+        if clip is None:
+            return
+        text = (clip.text() or "").strip()
+        if not text or text == self._last_seen_clip_text:
+            return
+        payload = detect_clipboard_stream(text)
+        if payload is None:
+            return
+
+        self._last_seen_clip_text = text
+        # Auto-import immediately if user opted into instant mode OR clicked "Open in Browser"
+        if self.config_manager.config.clipboard_auto_import or self.bridge_server.is_waiting_for_import:
+            self.bridge_server.clear_waiting_for_import()
+            self._on_bridge_import(payload)
+            return
+
+        self._pending_clip_payload = payload
+        self.clip_banner_lbl.setText(f"Stream detected in clipboard: {payload.summary()}")
+        resumable = self._resumable_download_jobs()
+        if resumable:
+            if len(resumable) == 1:
+                self.clip_update_job_btn.setText(f"Update Link: {resumable[0].title[:28]}")
+            else:
+                self.clip_update_job_btn.setText(f"Update Expired Job ({len(resumable)})")
+            self.clip_update_job_btn.setVisible(True)
+        else:
+            self.clip_update_job_btn.setVisible(False)
+        self.clip_banner_wrap.setVisible(True)
+
+    def _accept_clipboard_import(self) -> None:
+        payload = self._pending_clip_payload
+        self._dismiss_clipboard_banner()
+        if payload is not None:
+            self._on_bridge_import(payload)
+
+    def _apply_clipboard_to_expired_job(self) -> None:
+        payload = self._pending_clip_payload
+        if payload is None:
+            self._dismiss_clipboard_banner()
+            return
+        resumable = self._resumable_download_jobs()
+        if not resumable:
+            self._dismiss_clipboard_banner()
+            return
+
+        target: MediaJob
+        if len(resumable) == 1:
+            target = resumable[0]
+        else:
+            labels = [f"{j.title} ({j.status.value} — {j.job_id})" for j in resumable]
+            choice, ok = QInputDialog.getItem(
+                self,
+                "Choose Job to Update",
+                "Select which paused/failed download should receive this new stream link:",
+                labels,
+                0,
+                False,
+            )
+            if not ok:
+                return
+            target = resumable[labels.index(choice)]
+
+        self._dismiss_clipboard_banner()
+        try:
+            self.queue_manager.update_job_source_and_resume(
+                target.job_id,
+                payload.to_update_source_text(),
+                auto_resume=True,
+            )
+            self._tracked_job_id = target.job_id
+            self._update_activity_bar(target.job_id)
+        except Exception as exc:
+            QMessageBox.warning(self, "Could Not Update Link", str(exc))
+
+    def _dismiss_clipboard_banner(self) -> None:
+        self._pending_clip_payload = None
+        self.clip_banner_wrap.setVisible(False)
+
+    def _on_bridge_import(self, payload: StreamImportPayload) -> None:
+        self._dismiss_clipboard_banner()
+        self._switch_page(0)
+        self.downloader_tab.import_stream_payload(payload)
+        if payload.focus_window:
+            self.showNormal()
+            self.raise_()
+            self.activateWindow()
+
+    def _on_bridge_update_link(
+        self, job_id: str, payload: StreamImportPayload, auto_resume: bool
+    ) -> None:
+        target: MediaJob | None = None
+        if job_id:
+            cand = self.queue_manager.get_job(job_id)
+            if cand and cand.download_plan is not None and cand.status != JobStatus.RUNNING:
+                target = cand
+        if target is None:
+            resumable = self._resumable_download_jobs()
+            if resumable:
+                target = resumable[0]
+        if target is None:
+            # No paused/failed job to update — fall back to importing in DownloaderTab
+            self._on_bridge_import(payload)
+            return
+        try:
+            self.queue_manager.update_job_source_and_resume(
+                target.job_id,
+                payload.to_update_source_text(),
+                auto_resume=auto_resume,
+            )
+            self._tracked_job_id = target.job_id
+            self._update_activity_bar(target.job_id)
+            if payload.focus_window:
+                self.showNormal()
+                self.raise_()
+                self.activateWindow()
+        except Exception as exc:
+            QMessageBox.warning(self, "Could Not Update Link", str(exc))
+
+    def _on_open_in_browser(self, page_url: str) -> None:
+        self.bridge_server.mark_waiting_for_import(page_url)
+        QDesktopServices.openUrl(QUrl(page_url))
+        self.downloader_tab.show_waiting_for_browser(page_url)
+
     def _on_settings_saved(self) -> None:
         cfg = self.config_manager.config
         self.queue_manager.set_max_concurrent(cfg.max_concurrent_jobs)
         self.downloader_tab.apply_config_defaults(cfg)
         self.ffmpeg_tab.apply_config_defaults(cfg)
         self.decrypt_tab.apply_config_defaults(cfg)
+        self._sync_clip_watch_button()
+        self._apply_bridge_settings()
         self.refresh_tools(probe_versions=True)
 
     def refresh_tools(self, probe_versions: bool = True) -> None:
@@ -613,6 +874,21 @@ class MainWindow(QMainWindow):
         btn = self.nav_buttons[3]
         btn.setText(f"Queue ({total})" if total > 0 else "Queue")
 
+    def _cleanup_on_exit(self) -> None:
+        self.bridge_server.stop()
+        clip = QApplication.clipboard()
+        if clip is not None:
+            try:
+                clip.dataChanged.disconnect(self._on_clipboard_changed)
+            except (RuntimeError, TypeError):
+                pass
+        worker = getattr(self.downloader_tab, "_probe_worker", None)
+        if worker is not None and worker.isRunning():
+            worker.quit()
+            if not worker.wait(400):
+                worker.terminate()
+                worker.wait(400)
+
     def closeEvent(self, event: QCloseEvent) -> None:
         critical = self.queue_manager.critical_active_jobs()
         if critical:
@@ -635,6 +911,7 @@ class MainWindow(QMainWindow):
                 event.ignore()
                 return
             self.queue_manager.pause_all_for_exit()
+            self._cleanup_on_exit()
             event.accept()
             return
 
@@ -655,4 +932,5 @@ class MainWindow(QMainWindow):
                 event.ignore()
                 return
             self.queue_manager.pause_all_for_exit()
+        self._cleanup_on_exit()
         event.accept()

@@ -86,10 +86,16 @@ QFrame#AlertBanner {
     border-radius: 10px;
 }
 
-QFrame#InfoBanner {
+QFrame#InfoBanner, QFrame#StreamSummaryBar, QFrame#Card QFrame#StreamSummaryBar {
     background-color: %(info_bg)s;
     border: 1px solid %(info_border)s;
     border-radius: 10px;
+}
+
+QFrame#StreamDetailBar, QFrame#Card QFrame#StreamDetailBar {
+    background-color: %(sub_surface)s;
+    border: 1px solid %(border)s;
+    border-radius: 8px;
 }
 
 QLabel#AppTitle {
@@ -118,6 +124,11 @@ QLabel#SectionTitle {
 
 QLabel#MutedLabel {
     color: %(muted)s;
+    font-size: 12px;
+}
+
+QLabel#StreamDetailText {
+    color: %(text)s;
     font-size: 12px;
 }
 
@@ -354,7 +365,7 @@ QListWidget#StreamList, QFrame#Card QListWidget#StreamList {
 }
 
 QListWidget#StreamList::item {
-    padding: 7px 8px;
+    padding: 8px 10px;
     margin: 2px 0px;
     border-radius: 6px;
     color: %(text)s;
@@ -383,14 +394,14 @@ QListWidget#StreamList::indicator:checked {
     image: url("%(check_icon)s");
 }
 
-QTabWidget::pane {
+QTabWidget::pane, QFrame#Card QTabWidget::pane {
     border: 1px solid %(border)s;
     border-radius: 10px;
-    background-color: %(surface)s;
+    background-color: %(sub_surface)s;
     top: -1px;
 }
 
-QTabBar::tab {
+QTabBar::tab, QFrame#Card QTabBar::tab {
     background-color: transparent;
     color: %(muted)s;
     border: 1px solid transparent;
@@ -402,14 +413,15 @@ QTabBar::tab {
     font-weight: 600;
 }
 
-QTabBar::tab:selected {
-    background-color: %(surface)s;
+QTabBar::tab:selected, QFrame#Card QTabBar::tab:selected {
+    background-color: %(sub_surface)s;
     color: %(heading)s;
     border: 1px solid %(border)s;
     border-bottom: 2px solid %(accent)s;
 }
 
-QTabBar::tab:hover:!selected {
+QTabBar::tab:hover:!selected, QFrame#Card QTabBar::tab:hover:!selected {
+    background-color: %(btn_hover)s;
     color: %(text)s;
 }
 

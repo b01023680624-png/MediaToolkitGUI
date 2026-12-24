@@ -16,8 +16,6 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QLineEdit,
-    QListWidget,
-    QListWidgetItem,
     QMessageBox,
     QPlainTextEdit,
     QProgressBar,
@@ -45,6 +43,7 @@ from app.core.streams import (
     probe_streams,
 )
 from app.core.tools import ToolInfo
+from app.ui.stream_picker import StreamPickerWidget
 from app.ui.widgets import (
     CollapsibleSection,
     CommandPreviewBox,
@@ -268,26 +267,11 @@ class DownloaderTab(QWidget):
         st_hdr.addStretch()
         self.streams_card.body_layout().addLayout(st_hdr)
 
-        cols = QHBoxLayout()
-        cols.setSpacing(12)
-
-        # Column 1: Video Quality
-        vid_col, self.video_list, self.video_count_lbl = self._make_stream_column(
-            "Video Quality", single_select=True
-        )
-        # Column 2: Audio Tracks
-        aud_col, self.audio_list, self.audio_count_lbl = self._make_stream_column(
-            "Audio Tracks", single_select=False
-        )
-        # Column 3: Subtitles
-        sub_col, self.sub_list, self.sub_count_lbl = self._make_stream_column(
-            "Subtitles", single_select=False
-        )
-
-        cols.addWidget(vid_col, 5)
-        cols.addWidget(aud_col, 4)
-        cols.addWidget(sub_col, 3)
-        self.streams_card.body_layout().addLayout(cols)
+        self.stream_picker = StreamPickerWidget(compact_height=True)
+        self.video_list = self.stream_picker.video_list
+        self.audio_list = self.stream_picker.audio_list
+        self.sub_list = self.stream_picker.sub_list
+        self.streams_card.body_layout().addWidget(self.stream_picker)
         self.streams_card.setVisible(False)
         layout.addWidget(self.streams_card)
 
@@ -471,64 +455,9 @@ class DownloaderTab(QWidget):
 
         root.addWidget(make_scroll_page(content))
 
-    def _make_stream_column(
-        self, title: str, single_select: bool
-    ) -> tuple[QFrame, QListWidget, QLabel]:
-        col = QFrame()
-        col.setObjectName("StreamColumn")
-        v = QVBoxLayout(col)
-        v.setContentsMargins(12, 10, 12, 10)
-        v.setSpacing(8)
-
-        hdr = QHBoxLayout()
-        lbl = QLabel(title)
-        lbl.setObjectName("SectionTitle")
-        count_lbl = QLabel("0")
-        count_lbl.setObjectName("MutedLabel")
-        hdr.addWidget(lbl)
-        hdr.addWidget(count_lbl)
-        hdr.addStretch()
-
-        lst = QListWidget()
-        lst.setObjectName("StreamList")
-        lst.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        lst.setTextElideMode(Qt.TextElideMode.ElideRight)
-        lst.setMinimumHeight(136)
-        lst.setMaximumHeight(192)
-
-        if not single_select:
-            all_btn = QPushButton("All")
-            all_btn.setObjectName("LinkButton")
-            all_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-            all_btn.clicked.connect(lambda _=False, w=lst: self._set_all_checked(w, True))
-            none_btn = QPushButton("None")
-            none_btn.setObjectName("LinkButton")
-            none_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-            none_btn.clicked.connect(lambda _=False, w=lst: self._set_all_checked(w, False))
-            hdr.addWidget(all_btn)
-            hdr.addWidget(none_btn)
-
-        v.addLayout(hdr)
-        v.addWidget(lst)
-        return col, lst, count_lbl
-
-    def _set_all_checked(self, lst: QListWidget, checked: bool) -> None:
-        self._stream_sync_guard = True
-        try:
-            state = Qt.CheckState.Checked if checked else Qt.CheckState.Unchecked
-            for i in range(lst.count()):
-                item = lst.item(i)
-                if item.flags() & Qt.ItemFlag.ItemIsUserCheckable:
-                    item.setCheckState(state)
-        finally:
-            self._stream_sync_guard = False
-        self._sync_stream_picker_to_filters()
-
     def _connect_signals(self) -> None:
         self.url_picker.path_changed.connect(self._on_url_changed)
-        self.video_list.currentRowChanged.connect(lambda _: self._sync_stream_picker_to_filters())
-        self.audio_list.itemChanged.connect(lambda _: self._sync_stream_picker_to_filters())
-        self.sub_list.itemChanged.connect(lambda _: self._sync_stream_picker_to_filters())
+        self.stream_picker.selection_changed.connect(self._sync_stream_picker_to_filters)
 
         for sig in (
             self.save_name_edit.textChanged,
@@ -615,50 +544,11 @@ class DownloaderTab(QWidget):
         self.status_banner.setVisible(True)
 
     def populate_stream_picker(self, result: StreamProbeResult) -> None:
-        """Fill the 3-column Video / Audio / Subtitle lists from a StreamProbeResult."""
+        """Fill the tabbed Video / Audio / Subtitle picker from a StreamProbeResult."""
         self._probed_streams = result
         self._stream_sync_guard = True
         try:
-            self.video_list.clear()
-            for v in result.videos:
-                item = QListWidgetItem(v.display_label())
-                item.setData(Qt.ItemDataRole.UserRole, v)
-                self.video_list.addItem(item)
-            if result.videos:
-                no_vid = QListWidgetItem("None (Audio Only)")
-                no_vid.setData(Qt.ItemDataRole.UserRole, None)
-                self.video_list.addItem(no_vid)
-                self.video_list.setCurrentRow(0)
-            self.video_count_lbl.setText(f"({len(result.videos)})")
-
-            self.audio_list.clear()
-            if result.audios:
-                for a in result.audios:
-                    item = QListWidgetItem(a.display_label())
-                    item.setData(Qt.ItemDataRole.UserRole, a)
-                    item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
-                    item.setCheckState(Qt.CheckState.Checked)
-                    self.audio_list.addItem(item)
-            else:
-                empty = QListWidgetItem("Included in video / none separate")
-                empty.setFlags(Qt.ItemFlag.NoItemFlags)
-                self.audio_list.addItem(empty)
-            self.audio_count_lbl.setText(f"({len(result.audios)})")
-
-            self.sub_list.clear()
-            if result.subtitles:
-                for s in result.subtitles:
-                    item = QListWidgetItem(s.display_label())
-                    item.setData(Qt.ItemDataRole.UserRole, s)
-                    item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
-                    item.setCheckState(Qt.CheckState.Checked)
-                    self.sub_list.addItem(item)
-            else:
-                empty = QListWidgetItem("No subtitles in stream")
-                empty.setFlags(Qt.ItemFlag.NoItemFlags)
-                self.sub_list.addItem(empty)
-            self.sub_count_lbl.setText(f"({len(result.subtitles)})")
-
+            self.stream_picker.populate(result)
             total = len(result.videos) + len(result.audios) + len(result.subtitles)
             self.streams_count_pill.set_status(f"{total} streams loaded", "ok")
             self.streams_card.setVisible(True)
@@ -673,26 +563,7 @@ class DownloaderTab(QWidget):
             return
 
         res = self._probed_streams
-        cur_item = self.video_list.currentItem()
-        sel_video: StreamTrack | None = (
-            cur_item.data(Qt.ItemDataRole.UserRole) if cur_item is not None else None
-        )
-
-        sel_audios: list[StreamTrack] = []
-        for i in range(self.audio_list.count()):
-            it = self.audio_list.item(i)
-            if (it.flags() & Qt.ItemFlag.ItemIsUserCheckable) and it.checkState() == Qt.CheckState.Checked:
-                track = it.data(Qt.ItemDataRole.UserRole)
-                if track is not None:
-                    sel_audios.append(track)
-
-        sel_subs: list[StreamTrack] = []
-        for i in range(self.sub_list.count()):
-            it = self.sub_list.item(i)
-            if (it.flags() & Qt.ItemFlag.ItemIsUserCheckable) and it.checkState() == Qt.CheckState.Checked:
-                track = it.data(Qt.ItemDataRole.UserRole)
-                if track is not None:
-                    sel_subs.append(track)
+        sel_video, sel_audios, sel_subs = self.stream_picker.selected_tracks()
 
         sv, dv = build_video_selector(sel_video, res.videos)
         sa, da = build_multi_track_selector(sel_audios, res.audios)
@@ -917,25 +788,7 @@ class DownloaderTab(QWidget):
     ) -> tuple[StreamTrack | None, list[StreamTrack], list[StreamTrack]]:
         if self._probed_streams is None:
             return None, [], []
-        cur_item = self.video_list.currentItem()
-        sel_video: StreamTrack | None = (
-            cur_item.data(Qt.ItemDataRole.UserRole) if cur_item is not None else None
-        )
-        sel_audios: list[StreamTrack] = []
-        for i in range(self.audio_list.count()):
-            it = self.audio_list.item(i)
-            if (it.flags() & Qt.ItemFlag.ItemIsUserCheckable) and it.checkState() == Qt.CheckState.Checked:
-                t = it.data(Qt.ItemDataRole.UserRole)
-                if t is not None:
-                    sel_audios.append(t)
-        sel_subs: list[StreamTrack] = []
-        for i in range(self.sub_list.count()):
-            it = self.sub_list.item(i)
-            if (it.flags() & Qt.ItemFlag.ItemIsUserCheckable) and it.checkState() == Qt.CheckState.Checked:
-                t = it.data(Qt.ItemDataRole.UserRole)
-                if t is not None:
-                    sel_subs.append(t)
-        return sel_video, sel_audios, sel_subs
+        return self.stream_picker.selected_tracks()
 
     def _build_options(self, ensure_resumable: bool = False) -> DownloaderOptions:
         ffmpeg_info = self._tools.get("ffmpeg")

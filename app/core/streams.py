@@ -44,8 +44,20 @@ class StreamTrack:
                 return 0
         return 0
 
+    @staticmethod
+    def _is_uuid_like(value: str) -> bool:
+        return bool(re.search(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", value, re.IGNORECASE))
+
+    @classmethod
+    def _compact_id(cls, value: str) -> str:
+        if not value:
+            return ""
+        if cls._is_uuid_like(value) or len(value) > 24:
+            return value[:14] + "…"
+        return value
+
     def display_label(self) -> str:
-        """Human-friendly concise label for the GUI stream picker."""
+        """Human-friendly label putting key specs (resolution, language, bitrate, role) first."""
         if self.kind == "video":
             parts: list[str] = []
             if self.resolution:
@@ -53,7 +65,7 @@ class StreamTrack:
                 tag = {2160: "4K", 1440: "1440p", 1080: "1080p", 720: "720p", 480: "480p", 360: "360p"}.get(h, "")
                 parts.append(f"{self.resolution} ({tag})" if tag else self.resolution)
             else:
-                parts.append(self.group_id or f"Video #{self.index + 1}")
+                parts.append(self._compact_id(self.group_id) or f"Video #{self.index + 1}")
             if self.bandwidth_kbps > 0:
                 if self.bandwidth_kbps >= 1000:
                     parts.append(f"{self.bandwidth_kbps / 1000.0:.2f} Mbps")
@@ -69,25 +81,31 @@ class StreamTrack:
 
         if self.kind == "audio":
             parts = []
-            primary = self.name or self.language or self.group_id or f"Audio #{self.index + 1}"
-            if self.name and self.language and self.language.lower() not in self.name.lower():
-                primary = f"{self.name} ({self.language})"
-            parts.append(primary)
-            if self.group_id and self.group_id.lower() not in primary.lower():
-                parts.append(self.group_id)
-            if self.channels:
-                parts.append(f"{self.channels}ch")
+            has_human_name = bool(self.name or self.language)
+            if has_human_name:
+                primary = self.name or self.language
+                if self.name and self.language and self.language.lower() not in self.name.lower():
+                    primary = f"{self.name} ({self.language})"
+                parts.append(primary)
+                if self.group_id and not self._is_uuid_like(self.group_id) and self.group_id.lower() not in primary.lower():
+                    parts.append(self.group_id)
             if self.bandwidth_kbps > 0:
                 parts.append(f"{self.bandwidth_kbps} Kbps")
+            if self.channels:
+                parts.append(f"{self.channels}ch")
             if self.codecs:
                 parts.append(self.codecs.split(".")[0])
             if self.role and self.role.lower() not in ("main", ""):
                 parts.append(self.role)
+            if not has_human_name and self.group_id:
+                parts.append(self._compact_id(self.group_id))
+            if not parts:
+                parts.append(f"Audio #{self.index + 1}")
             return "  •  ".join(parts)
 
         # Subtitle
         parts = []
-        primary = self.name or self.language or self.group_id or f"Subtitle #{self.index + 1}"
+        primary = self.name or self.language or self._compact_id(self.group_id) or f"Subtitle #{self.index + 1}"
         if self.name and self.language and self.language.lower() not in self.name.lower():
             primary = f"{self.name} ({self.language})"
         parts.append(primary)
@@ -95,7 +113,73 @@ class StreamTrack:
             parts.append(self.role)
         if self.extension:
             parts.append(self.extension.upper())
+        if self.group_id and not self._is_uuid_like(self.group_id) and self.group_id.lower() not in primary.lower():
+            parts.append(self.group_id)
         return "  •  ".join(parts)
+
+    def detail_summary_line(self) -> str:
+        """Full untruncated single-line metadata summary for the selected track inspector strip."""
+        fields: list[str] = []
+        if self.resolution:
+            fields.append(f"Res: {self.resolution}")
+        if self.name:
+            fields.append(f"Name: {self.name}")
+        if self.language:
+            fields.append(f"Lang: {self.language}")
+        if self.bandwidth_kbps > 0:
+            bw = (
+                f"{self.bandwidth_kbps / 1000.0:.2f} Mbps"
+                if self.bandwidth_kbps >= 1000
+                else f"{self.bandwidth_kbps} Kbps"
+            )
+            fields.append(f"Bitrate: {bw}")
+        if self.channels:
+            fields.append(f"Channels: {self.channels}ch")
+        if self.frame_rate and self.frame_rate not in ("0", "0.0"):
+            fields.append(f"FPS: {self.frame_rate}")
+        if self.video_range:
+            fields.append(f"Range: {self.video_range}")
+        if self.codecs:
+            fields.append(f"Codec: {self.codecs}")
+        if self.role:
+            fields.append(f"Role: {self.role}")
+        if self.extension:
+            fields.append(f"Format: {self.extension.upper()}")
+        if self.group_id:
+            fields.append(f"ID: {self.group_id}")
+        return "   |   ".join(fields) if fields else self.display_label()
+
+    def detail_tooltip(self) -> str:
+        """Multi-line tooltip displaying every available stream property without truncation."""
+        rows: list[str] = [f"Type: {self.kind.capitalize()}"]
+        if self.resolution:
+            rows.append(f"Resolution: {self.resolution}")
+        if self.name:
+            rows.append(f"Name: {self.name}")
+        if self.language:
+            rows.append(f"Language: {self.language}")
+        if self.bandwidth_kbps > 0:
+            bw = (
+                f"{self.bandwidth_kbps / 1000.0:.2f} Mbps ({self.bandwidth_kbps} Kbps)"
+                if self.bandwidth_kbps >= 1000
+                else f"{self.bandwidth_kbps} Kbps"
+            )
+            rows.append(f"Bitrate: {bw}")
+        if self.channels:
+            rows.append(f"Channels: {self.channels}")
+        if self.frame_rate and self.frame_rate not in ("0", "0.0"):
+            rows.append(f"Frame Rate: {self.frame_rate} fps")
+        if self.video_range:
+            rows.append(f"Video Range: {self.video_range}")
+        if self.codecs:
+            rows.append(f"Codec: {self.codecs}")
+        if self.role:
+            rows.append(f"Role: {self.role}")
+        if self.extension:
+            rows.append(f"Format: {self.extension.upper()}")
+        if self.group_id:
+            rows.append(f"Stream ID: {self.group_id}")
+        return "\n".join(rows)
 
 
 @dataclass
